@@ -40,8 +40,8 @@ from load_data import get_target, load
 from paths import (analysis_path, done_splits, run_dir, split_files, update_index,
                    write_config)
 from preprocess_data import canonical_ids, prepare_one
-from utility import (MixedEffectsClassifier, attach_person, block_days, scores, seed_set,
-                     select_slopes)
+from utility import (MixedEffectsClassifier, attach_person, balanced_accuracy, block_days,
+                     scores, seed_set, select_slopes)
 
 # ----------------------------------------------------------------------------- defaults
 TARGET = "computer_work"      # change here, or pass --target
@@ -238,11 +238,16 @@ def run_target(sp, tgt_uuid, tr_day, slope_idx, args, split_id):
                                          fe_p=args.fe_p, vcp_p=args.vcp_p,
                                          classes=[0.0, 1.0], missing_label=np.nan)
             clf.fit(Xclf, y_al)
-            auroc, auprc = scores(yte, clf.decision_function(Xte))
+            # one decision_function call feeds all three metrics: the ranking pair off the
+            # linear predictor, balanced accuracy off its sign (p >= 0.5)
+            logit = clf.decision_function(Xte)
+            auroc, auprc = scores(yte, logit)
+            bal_acc = np.nan if args.no_bal_acc else balanced_accuracy(yte, logit)
             lab = int(np.sum(~np.isnan(y_al)))
             rows.append(dict(split=split_id, target=pid, method=method, round=rnd,
                              n_labeled=lab, acquired=lab - len(seed_rows),
-                             auroc=auroc, auprc=auprc, n_pos_test=n_pos_te,
+                             auroc=auroc, auprc=auprc, bal_acc=bal_acc,
+                             n_pos_test=n_pos_te,
                              self_share=float(np.mean([sp.owner[i] == tgt_uuid for i in bought]))
                              if bought else np.nan,
                              fit_failed=bool(clf.fit_failed_), seed_flagged=bool(flagged)))
@@ -309,6 +314,12 @@ def main():
                          "the priors, not on the acquisition -- so turn this on for exactly "
                          "ONE queue entry, or the same slow fits are repeated once per method. "
                          "A split whose CSV already exists is skipped, so resubmitting is free.")
+    ap.add_argument("--no_bal_acc", action="store_true",
+                    help="drop the bal_acc column. It is ON by default and costs nothing -- "
+                         "(TPR+TNR)/2 of the hard labels p >= 0.5, the DEFAULT threshold, with "
+                         "nothing tuned on the test days. Unlike auroc/auprc it reads the "
+                         "model's calibration too, so on a low-prevalence target it can sit at "
+                         "0.50 while the ranking metrics move; see utility.balanced_accuracy.")
     ap.add_argument("--no_index", action="store_true",
                     help="do not touch results/index.csv -- for parallel jobs, which would "
                          "otherwise race on one file; run `python paths.py --reindex` after")

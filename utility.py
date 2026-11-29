@@ -43,7 +43,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from scipy.special import expit
-from sklearn.metrics import average_precision_score, roc_auc_score
+from sklearn.metrics import average_precision_score, balanced_accuracy_score, roc_auc_score
 from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
 
 try:                                             # the wrapper is optional for the plain helpers
@@ -243,6 +243,26 @@ def scores(y, logit):
         return np.nan, np.nan
     p = np.clip(expit(logit), 1e-9, 1 - 1e-9)
     return roc_auc_score(y, logit), average_precision_score(y, p)
+
+
+def balanced_accuracy(y, logit, threshold=0.0):
+    """Balanced accuracy at the DEFAULT threshold. NaN when the test rows are single-class.
+
+    ``(TPR + TNR) / 2`` of the HARD labels ``p >= 0.5``, which on a linear predictor is
+    ``logit >= 0``. Nothing is tuned on the test days, and that is the point: this is the number
+    a deployed model with no calibration step would actually get, where AUROC and AUPRC are the
+    numbers an oracle that picks the threshold afterwards would get.
+
+    It therefore reads CALIBRATION as well as ranking. On a 16%-positive target a model that
+    ranks well but puts almost every block below 0.5 sits near 0.50 here while scoring well
+    there -- so this curve can stay flat while the ranking metrics move, and the gap between
+    them is a finding about the intercept rather than a broken metric.
+    """
+    y = np.asarray(y)
+    if not 0 < y.sum() < len(y):
+        return np.nan
+    yhat = (np.asarray(logit, float) >= threshold).astype(float)
+    return float(balanced_accuracy_score(y, yhat))
 
 
 # ----------------------------------------------------------------------------- skactiveml wrapper
