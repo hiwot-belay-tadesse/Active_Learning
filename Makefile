@@ -7,6 +7,8 @@
 #   make dry_cohort                       print that sbatch line, submit nothing
 #   make submit_frozen                    frozen_mixed_al.py to SLURM, split x method array
 #   make dry_frozen                       print those sbatch lines, submit nothing
+#   make submit_personal                  personal_al.py to SLURM, one array task per split
+#   make dry_personal                     print that sbatch line, submit nothing
 #   make local                            the whole QUEUE in this shell (DRYRUN path)
 #   make dry                              print what would be submitted, submit nothing
 #   make refs RUN=<folder>                100%-label reference models for a finished run
@@ -71,13 +73,13 @@ TAGFLAG := $(if $(TAG),--tag $(TAG),)
 ONLYFLAG := $(if $(ONLY),--only $(ONLY),)
 RUNFLAG := $(if $(RUN),--run $(RUN),--contains r$(ROUNDS)x$(BATCH))
 
-.PHONY: help run submit submit_cohort dry_cohort submit_frozen dry_frozen local dry refs python sweep grid bar reindex selftest clean-logs
+.PHONY: help run submit submit_cohort dry_cohort submit_frozen dry_frozen submit_personal dry_personal local dry refs python sweep grid bar reindex selftest clean-logs
 
 python:
 	@echo $(PY)
 
 help:
-	@sed -n '2,23p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '2,25p' Makefile | sed 's/^# \{0,1\}//'
 
 # -------------------------------------------------------------------- running
 run:
@@ -186,6 +188,63 @@ dry_frozen:
 	@echo '  -> $(NFMETH) submissions x $(FSPLITS) splits = $(shell echo $$(( $(NFMETH) * $(FSPLITS) ))) tasks'
 	@echo '  -> results/$(TARGET)/$(TARGET)_w$(BLOCK)_<method>_r$(FROUNDS)x$(FBATCH)_s$(FSLOPES)_frozenmixed/'
 	@echo '  -> after the arrays drain: make reindex'
+
+# personal_al.py -- the opposite corner of main.py's design: one participant, one model, one
+# pool. The active learner may query the TARGET's own unlabelled blocks and nobody else's, so
+# there is no provenance question and no cohort to buy from.
+#
+# ONE submission, not one per method: personal_al.py loops over --methods inside a single
+# process and writes them all to one folder, which is what the existing
+# results/<t>/personal/<t>_20_splits run already contains. So the array is over SPLITS alone.
+#
+# --name is NOT optional here. personal_al.py's default folder name interpolates --splits, so
+# an array task passing `--splits 1` would land in <t>_1_splits; pinning the name keeps all
+# PSPLITS tasks merging into one correctly-labelled folder.
+#
+# Cost: the pool is one person's few hundred blocks rather than the cohort's ~11000, so a task
+# is minutes plus the data load. PTIME is generous.
+PSPLITS ?= 20
+PROUNDS ?= 10
+PBATCH  ?= 3
+PNSEED  ?= 3
+PNSEEDPOS ?= 1
+# `uncertainty` (scikit-activeml least-confident), NOT `laplace`: pooled_lr_al.py's EU arm does
+# not exist in this scope, and the two are different acquisitions -- pool_compare_grid.py drops
+# the pair rather than lining them up.
+PMETHOD ?= uncertainty coreset typiclust probcover random
+PTIME   ?= 0-02:00
+PPART   ?= shared
+PMEM    ?= 8000
+PARRAY  ?= 0-$(shell echo $$(( $(PSPLITS) - 1 )))
+PNAME   ?= $(TARGET)_$(PSPLITS)_splits
+PEXTRA  ?=
+
+# Quoted on the same terms as COHORT_WRAP and FROZEN_WRAP: the recipes double-quote it, so the
+# body holds no double quotes, and SLURM's own variable is escaped (\$$) to survive into --wrap
+# and be expanded by the job rather than by make.
+PERSONAL_WRAP = set -e; export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1; \
+	$(PY) -u personal_al.py --target $(TARGET) --block $(BLOCK) --methods $(PMETHOD) \
+	--rounds $(PROUNDS) --batch $(PBATCH) --n_seed $(PNSEED) --n_seed_pos $(PNSEEDPOS) \
+	--splits 1 --first_split \$$SLURM_ARRAY_TASK_ID --name $(PNAME) --resume --no_index \
+	$(PEXTRA)
+
+submit_personal:
+	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
+	@echo "submitting with $(PY)"
+	@mkdir -p cluster/logs/personal
+	sbatch -J pers_$(TARGET) --array=$(PARRAY) -n 1 -N 1 -t $(PTIME) -p $(PPART) \
+	  --mem=$(PMEM) -o cluster/logs/personal/out_%A_%a.txt \
+	  -e cluster/logs/personal/err_%A_%a.txt \
+	  --wrap "$(PERSONAL_WRAP)"
+
+dry_personal:
+	@echo "sbatch -J pers_$(TARGET) --array=$(PARRAY) -t $(PTIME) -p $(PPART) --mem=$(PMEM) --wrap:"
+	@echo "    $(PERSONAL_WRAP)"
+	@echo
+	@echo '  -> 1 submission x $(PSPLITS) splits = $(PSPLITS) tasks, all 5 arms in each'
+	@echo '  -> results/$(TARGET)/personal/$(PNAME)/'
+	@echo '  -> after the array drains: $(PY) personal_reference.py --run results/$(TARGET)/personal/$(PNAME)'
+	@echo '  -> then: make reindex'
 
 # -------------------------------------------------------------- after a run
 # Jobs run with --no_index to keep concurrent writers off results/index.csv; this rebuilds it
