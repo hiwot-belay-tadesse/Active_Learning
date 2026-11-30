@@ -49,6 +49,11 @@ target-blind acquisition produces for free.
 Each split also writes ``analysis/reference_auroc_split<k>.csv``: `pooled_full`, this same LR
 on 100% of the labels, scored per target -- the matched ceiling. ``--no_refs`` skips it.
 
+Three metrics per row, the curves and the ceiling alike: AUROC and AUPRC off the decision
+values, and `bal_acc`, balanced accuracy at the DEFAULT 0.5 threshold -- which reads the fit's
+calibration rather than only its ranking, and so can sit at 0.50 on a low-prevalence target
+whose ranking is good. ``--no_bal_acc`` drops it.
+
 Written to main.py's schema -- ``per_round_split<k>.csv`` and ``queries_split<k>.csv`` with the
 same columns, including ``owner`` and ``is_self`` -- so the provenance figures work unchanged.
 Results land under ``results/<target>/global_lr/``, a scope of their own, which also stops
@@ -73,7 +78,7 @@ from main import build_strategy
 from paths import (analysis_path, done_splits, run_dir, split_files, update_index,
                    write_config)
 from preprocess_data import canonical_ids, prepare_one
-from utility import block_days, scores, seed_set
+from utility import balanced_accuracy, block_days, scores, seed_set
 
 METHODS = ["laplace", "uncertainty", "coreset", "typiclust", "probcover", "random"]
 SKACTIVEML = {"coreset", "typiclust", "probcover"}
@@ -106,9 +111,13 @@ def full_reference(sp, targets, args, split_id):
     rows = []
     for u in targets:
         Zte, yte = sp.test_of(u)
-        auroc, auprc = scores(yte, decide(clf, Zte))
+        dv = decide(clf, Zte)
+        auroc, auprc = scores(yte, dv)
         rows.append(dict(split=split_id, target=sp.ids[u], model="pooled_full",
-                         auroc=auroc, auprc=auprc, n_test=len(yte),
+                         auroc=auroc, auprc=auprc,
+                         bal_acc=(np.nan if getattr(args, "no_bal_acc", False)
+                                  else balanced_accuracy(yte, dv)),
+                         n_test=len(yte),
                          n_pos_test=int(np.sum(yte == 1)), n_train=int(len(sp.y)),
                          C=args.C, fit_failed=bool(failed)))
     return pd.DataFrame(rows)
@@ -242,10 +251,14 @@ def run_target(sp, tgt_uuid, tr_day, args, split_id):
                                         owner=sp.ids.get(sp.owner[i], sp.owner[i]),
                                         is_self=bool(sp.owner[i] == tgt_uuid)))
                 clf, failed = fit_lr(sp.Z[labelled], sp.y[labelled], args)
-            auroc, auprc = scores(yte, decide(clf, Zte))
+            # one decision pass feeds all three: the ranking pair off the decision values,
+            # balanced accuracy off their sign (p >= 0.5)
+            dv = decide(clf, Zte)
+            auroc, auprc = scores(yte, dv)
+            bal_acc = np.nan if args.no_bal_acc else balanced_accuracy(yte, dv)
             rows.append(dict(split=split_id, target=pid, method=method, round=rnd,
                              n_labeled=len(labelled), acquired=len(labelled) - len(seed_rows),
-                             auroc=auroc, auprc=auprc, n_pos_test=n_pos_te,
+                             auroc=auroc, auprc=auprc, bal_acc=bal_acc, n_pos_test=n_pos_te,
                              self_share=(float(np.mean([sp.owner[i] == tgt_uuid
                                                         for i in bought]))
                                          if bought else np.nan),
@@ -309,6 +322,13 @@ def main():
     ap.add_argument("--name", default=None, help="the folder name outright")
     ap.add_argument("--resume", action="store_true", help="skip splits already written")
     ap.add_argument("--no_index", action="store_true")
+    ap.add_argument("--no_bal_acc", action="store_true",
+                    help="drop the bal_acc column from the curves AND from pooled_full. It is "
+                         "ON by default and costs nothing -- (TPR+TNR)/2 of the hard labels "
+                         "p >= 0.5, the DEFAULT threshold, nothing tuned on the test days. "
+                         "Unlike auroc/auprc it reads the model's calibration too, so on a "
+                         "low-prevalence target it can sit at 0.50 while the ranking metrics "
+                         "move; see utility.balanced_accuracy.")
     ap.add_argument("--no_refs", action="store_true",
                     help="skip the 100%%-label reference. One extra LR per split, so it is on "
                          "by default and reference_models.py is not needed for this scope.")

@@ -100,6 +100,13 @@ TARGETS = {
         name="in_a_meeting", label_col="label:IN_A_MEETING", mode="column",
         groups=ACTIVITY_GROUPS, drop=DROP_CONTEXT, min_per_class=20,
         note="the original meeting target"),
+    "sleeping": Target(
+        name="sleeping", label_col="label:SLEEPING", mode="column",
+        groups=ACTIVITY_GROUPS, drop=DROP_CONTEXT, min_per_class=20,
+        note="same 124 features as computer_work; 52 of 53 participants eligible, 29% positive "
+             "-- nearly twice COMPUTER_WORK's prevalence, so AUPRC chance moves with it. Note "
+             "DROP_CONTEXT removes discrete:time_of_day, which is the single strongest cue for "
+             "this label: the model must sense sleep, not read the clock"),
     "walking": Target(
         name="walking", label_col="label:FIX_walking", mode="contrast",
         groups=("watch_acceleration",), drop=(), negatives=WALKING_NEGATIVES, min_per_class=10,
