@@ -44,6 +44,13 @@ Written to the same schema as ``main.py`` -- ``per_round_split<k>.csv`` and
 Pass ``--no_siblings`` there: the configuration gate compares mixed-effects settings this run
 does not have, so the merge with pooled runs is not meaningful, only the side-by-side reading.
 
+Each split also writes its own matched ceiling, ``analysis/reference_auroc_personal_split<k>.csv``
+-- ``personal_full``, this same LR on 100% of each target's own blocks (``--no_refs`` skips it).
+The grid reads the test prevalence from that file too, so without it a panel loses both its
+ceiling and its chance line. ``personal_reference.py`` still writes the identical file for runs
+finished before this existed; prefer this path, because that script takes its target from its
+own default rather than from the run.
+
     python personal_al.py --methods uncertainty random --splits 3
     python personal_al.py --methods uncertainty random --first_split 0 --splits 1 --resume
 """
@@ -58,7 +65,8 @@ from sklearn.linear_model import LogisticRegression
 
 from load_data import get_target, load
 from main import build_strategy
-from paths import done_splits, run_dir, split_files, update_index, write_config
+from paths import (analysis_path, done_splits, run_dir, split_files, update_index,
+                   write_config)
 from preprocess_data import canonical_ids, prepare_one
 from utility import block_days, scores, seed_set
 
@@ -189,6 +197,30 @@ def run_target(sp, uuid, tr_day, args, split_id):
     return rows, queries
 
 
+def full_reference(sp, targets, args, split_id):
+    """-> one row per target: `fit_lr` on 100% of that target's OWN training blocks.
+
+    The matched ceiling for this scope, and the only one that is: `pooled_full` fits the whole
+    cohort and `mixed_full` adds random effects, so neither answers "how far did the budget get
+    towards what THIS model, on THIS pool, can do". Every other scope already writes its own
+    ceiling beside its curves; this one used to need a separate personal_reference.py pass, and
+    that pass took --target from its own default rather than from the run -- so pointing it at a
+    run of a different target silently produced a ceiling for the wrong cohort. Computing it
+    here cannot go wrong that way: the target, the block, C and the split are the run's own.
+    """
+    rows = []
+    for u in targets:
+        own = sp.rows_of(u)
+        dec, failed = fit_lr(sp.Z[own], sp.y[own], args)
+        Zte, yte = sp.test_of(u)
+        auroc, auprc = scores(yte, dec(Zte))
+        rows.append(dict(split=split_id, target=sp.ids[u], model="personal_full",
+                         auroc=auroc, auprc=auprc, n_test=len(yte),
+                         n_pos_test=int(np.sum(yte == 1)), n_train=int(len(own)),
+                         C=args.C, fit_failed=bool(failed)))
+    return pd.DataFrame(rows)
+
+
 def run_split(data, cols, split_id, args, ids=None):
     t0 = time.time()
     sp, ids, (tr_day, _) = prepare_one(data, cols, seed=split_id, W=args.block, ids=ids)
@@ -202,7 +234,10 @@ def run_split(data, cols, split_id, args, ids=None):
         queries += q
         if n % 10 == 0 or n == len(targets):
             print(f"    {n}/{len(targets)} targets, {time.time() - t0:.0f}s", flush=True)
-    return pd.DataFrame(rows), pd.DataFrame(queries), ids
+    # The same `sp` and the same target list the curves were scored on, so the ceiling is
+    # paired with them target by target -- which is what the grid needs to draw both.
+    F = None if args.no_refs else full_reference(sp, targets, args, split_id)
+    return pd.DataFrame(rows), pd.DataFrame(queries), F, ids
 
 
 def main():
@@ -227,6 +262,10 @@ def main():
     ap.add_argument("--class_weight", default=None, choices=[None, "balanced"],
                     help="'balanced' reweights by class frequency; off by default, since it "
                          "changes the operating point and AUROC is threshold-free anyway")
+    ap.add_argument("--no_refs", action="store_true",
+                    help="skip the personal_full ceiling. It is one LR per target on that\n"
+                         "target's own blocks -- cheap next to the acquisition loop -- so it\n"
+                         "is on by default and the grid can draw a ceiling without a second pass")
     ap.add_argument("--min_test_pos", type=int, default=1,
                     help="skip a target with fewer positive test rows than this")
     ap.add_argument("--max_targets", type=int, default=0, help="debug: stop after N targets")
@@ -269,13 +308,20 @@ def main():
     for k in range(args.first_split, args.first_split + args.splits):
         if k in have:
             continue
-        R, Q, ids = run_split(data, cols, k, args, ids)
+        R, Q, F, ids = run_split(data, cols, k, args, ids)
         if args.max_targets:
             keep = list(dict.fromkeys(R.target))[:args.max_targets]
             R, Q = R[R.target.isin(keep)], Q[Q.target.isin(keep)]
+            if F is not None:
+                F = F[F.target.isin(keep)]
         f_round, f_query = split_files(out, k)
         R.to_csv(f_round, index=False)
         Q.to_csv(f_query, index=False)
+        # The name personal_reference.py already uses, so the two are interchangeable and
+        # neither clobbers the COHORT-level reference_auroc_split<k>.csv that
+        # reference_models.py writes into this same analysis/ dir.
+        if F is not None:
+            F.to_csv(analysis_path(out, f"reference_auroc_personal_split{k}.csv"), index=False)
         if not args.no_index:
             update_index(out, cfg)
 
