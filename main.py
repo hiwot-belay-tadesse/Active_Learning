@@ -68,6 +68,12 @@ def build_strategy(name, seed, typiclust_k=TYPICLUST_K, eer_candidates=50):
     if name == "coreset":
         return CoreSet(random_state=seed)
     if name == "typiclust":
+        # skactiveml 1.0.1's TypiClust.query raises UnboundLocalError once every cluster holds
+        # a labelled sample -- reachable whenever the pool has about as few DISTINCT points as
+        # labels, which a personal run on a watch-only target does at the last round. The patch
+        # is upstream's own fallback branch with `cluster_id` guarded; see skactiveml_patch.
+        import skactiveml_patch                                      # noqa: PLC0415
+        skactiveml_patch.apply()
         return TypiClust(random_state=seed, k=typiclust_k)
     if name == "probcover":
         # delta (the covering radius) is estimated from clustering purity, which needs the
