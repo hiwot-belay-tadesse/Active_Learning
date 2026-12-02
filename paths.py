@@ -58,9 +58,12 @@ def run_id(target, block, methods, rounds, batch, n_slopes, tag=None):
 #   full_global  ONE model for everybody, one acquisition stream for the cohort (cohort_al.py)
 #   global_lr    one PLAIN LR per target, buying from everyone (pooled_lr_al.py) -- main.py's
 #                pool and seed with no personalisation, so the two isolate the model class
+#   frozen_fe    frozen leave-the-target-out fixed effects + ONE per-target deviation refitted
+#                each round (frozen_fe_al.py); --label_rule pooled|own decides whether another
+#                participant's label moves that deviation, --pool which rows can be queried
 #
 # Discovery accepts a run at either depth, so folders written before this existed keep working.
-SCOPES = ("global", "personal", "full_global", "global_lr")
+SCOPES = ("global", "personal", "full_global", "global_lr", "frozen_fe")
 
 
 def run_dir(target, block, methods, rounds, batch, n_slopes, tag=None, root=RESULTS_ROOT,
