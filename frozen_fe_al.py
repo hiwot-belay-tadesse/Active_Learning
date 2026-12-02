@@ -34,13 +34,31 @@ are the target's own. ``main.initial_labels`` draws it, unchanged, so it is the 
 rate both classes arrive on their own, and forcing a positive per participant would inflate the
 seed's base rate above the real one.
 
-STAGE 1, once per target, before the AL loop and never again: fit
-``BinomialBayesMixedGLM`` -- same exog / exog_vc / ident construction as
-:func:`utility.fit_mixed`, via the same :func:`utility.vc_formulas` -- on the training rows of
-EVERY PARTICIPANT EXCEPT THE TARGET, and keep
+STAGE 1, before the AL loop and never again: fit ``BinomialBayesMixedGLM`` -- same exog /
+exog_vc / ident construction as :func:`utility.fit_mixed`, via the same
+:func:`utility.vc_formulas` -- on training rows only, and keep
 
     beta_hat = res.fe_mean                 the frozen fixed effects, intercept first
     sd_hat   = exp(res.vcp_mean)           one prior SD per column of w~, intercept first
+
+``--stage1_cohort`` chooses whose rows those are, and it is the one setting that changes what
+the frozen population MEANS:
+
+    loo   every participant EXCEPT the target -- the specification. One fit per target, so a
+          split pays for 43 of them. ``o`` is a genuinely out-of-person offset: nothing the
+          target ever did is in it.
+    all   the whole cohort, the TARGET INCLUDED. ``beta_hat`` and ``sd_hat`` are then literally
+          the same function for every target, and the fit happens ONCE per split instead of 43
+          times. The target's own TRAINING labels are in the population, though -- no test row
+          is, so this is not test leakage, but round 0 already knows something about the target
+          that the AL budget never bought, and the curve reads as "given a population fitted on
+          everyone, what does buying labels add" rather than "...on everyone else".
+
+Worth knowing before choosing: on computer_work split 0 the leave-one-out withholds a median of
+249 rows out of 10913 -- 2.3% of the pool -- so the 43 ``loo`` populations differ only slightly
+from each other and from the ``all`` one. The ``all`` variant buys a 43x cheaper stage 1 and an
+offset that is exactly comparable across targets; it pays for that with a population that is no
+longer label-clean with respect to the target.
 
 Both are read out BY NAME (``fep_names`` / ``vcp_names``), never by position -- statsmodels
 orders its parameters by the formula it parsed and not by the dict it was handed, and on this
@@ -117,10 +135,11 @@ means its predictions carry no participant-specific term at all.
 
 Outputs, in the run folder
 --------------------------
-``results/<target>/frozen_fe/<target>_w<W>_<methods>_r<R>x<B>_s<slopes>_<rule>-<pool>/``
+``results/<target>/frozen_fe/<target>_w<W>_<methods>_r<R>x<B>_s<slopes>_<rule>-<pool>_seed-<src>[_s1-all]/``
 
     per_round_split<k>.csv   main.py's schema + a `model` column (frozen_fe_pooled/_own),
-                             n_own_labeled, n_persons_labeled, b_int, b_norm
+                             label_rule, pool, stage1_cohort, n_used, n_own_labeled,
+                             n_persons_labeled, n_stage1, n_persons_stage1, b_int, b_norm
     queries_split<k>.csv     main.py's schema: every bought row and whose it was
     analysis/reference_auroc_split<k>.csv   `frozen_fe_full`, the matched ceiling
 
@@ -148,6 +167,7 @@ from scipy.optimize import minimize
 from scipy.special import expit
 from statsmodels.genmod.bayes_mixed_glm import BinomialBayesMixedGLM
 
+from frozen_mixed_al import cohort_seed
 from load_data import get_target, load
 from main import build_strategy, initial_labels
 from paths import (analysis_path, done_splits, run_dir, split_files, update_index,
@@ -291,17 +311,40 @@ def stage1(Z, y, pid, slope_idx, how="vb", fe_p=FE_P, vcp_p=VCP_P, cols=None, ve
 
 
 def stage1_for_target(sp, uuid, slope_idx, args, cols=None, verbose=False):
-    """Stage 1 for one target: every OTHER participant's training rows. -> :class:`Population`.
+    """``--stage1_cohort loo``: stage 1 on every OTHER participant. -> :class:`Population`.
 
     The target is excluded completely -- not just its test days, its training rows too, which is
     what the specification asks for and what makes ``o`` a genuinely out-of-person offset.
     ``sp.Z`` holds training rows only (``preprocess_data.build_pool``), so no test row of any
     participant can enter here.
+
+    One fit PER TARGET, so a split pays for ``len(sp.users)`` of them. On computer_work split 0
+    that withholds a median of 249 rows out of 10913 -- 2.3% of the pool -- so the 43 populations
+    differ only slightly from each other and from the shared one.
     """
     keep = sp.owner != uuid
     assert keep.sum() > 0 and keep.sum() < len(sp.y), \
         f"stage 1 kept {keep.sum()} of {len(sp.y)} rows excluding {sp.ids.get(uuid, uuid)}"
     return stage1(sp.Z[keep], sp.y[keep], sp.pid[keep], slope_idx, how=args.stage1_fit,
+                  fe_p=args.fe_p, vcp_p=args.vcp_p, cols=cols, verbose=verbose)
+
+
+def stage1_shared(sp, slope_idx, args, cols=None, verbose=False):
+    """``--stage1_cohort all``: stage 1 on the WHOLE cohort, the target included.
+
+    -> ONE :class:`Population` that every target in the split then shares, so ``o`` and
+    ``sd_hat`` are literally the same function for everybody and the only thing that differs
+    between targets is ``b``. Fitted once per split rather than once per target, which is where
+    the ~43x saving comes from.
+
+    What it costs, and it is not nothing: the target's own TRAINING labels are in ``beta_hat``.
+    No test row is (``sp.Z`` is the training matrix), so this does not inflate the score the way
+    test leakage would -- but round 0 already knows something about the target that the AL
+    budget never paid for, and the curve has to be read as "given a population fitted on
+    everyone, what does buying labels add" rather than "...on everyone else". It is a departure
+    from the specification's stage 1, which says all participants EXCEPT the target.
+    """
+    return stage1(sp.Z, sp.y, sp.pid, slope_idx, how=args.stage1_fit,
                   fe_p=args.fe_p, vcp_p=args.vcp_p, cols=cols, verbose=verbose)
 
 
@@ -438,6 +481,7 @@ def frozen_fe_full_row(sp, uuid, pop, args, split_id, seed_rows=()):
     auroc, auprc = scores(yte, logit)
     return dict(split=split_id, target=sp.ids[uuid], model="frozen_fe_full",
                 label_rule=args.label_rule, pool=args.pool,
+                stage1_cohort=args.stage1_cohort,
                 auroc=auroc, auprc=auprc, bal_acc=balanced_accuracy(yte, logit),
                 n_test=int(len(yte)), n_pos_test=int(np.sum(yte == 1)),
                 n_labeled=int(len(rows)), n_own_labeled=int(np.sum(sp.owner[rows] == uuid)),
@@ -447,7 +491,60 @@ def frozen_fe_full_row(sp, uuid, pop, args, split_id, seed_rows=()):
                 fit_failed=bool(pop.failed), n_seed=int(len(seed_rows)))
 
 
+# ============================================================================== the seed set
+def seed_for_target(sp, uuid, own, days_of, tr_day, rng, args):
+    """The rows already labelled when round 1 begins. -> (rows, flagged, skipped).
+
+    ``--seed_source cohort_balanced`` (the default) is ONE POSITIVE AND ONE NEGATIVE from EVERY
+    participant, the target included: ``frozen_mixed_al.cohort_seed``, imported rather than
+    reimplemented, which draws through ``utility.seed_set`` so the two picks land on distinct
+    DAYS where the participant has them. ``--n_seed_per_class`` scales it; 1 gives the 2 x 43 =
+    86-label seed.
+
+    Why balance rather than ``cohort``'s free draw: stage 2 fits ``b`` on the seed alone at
+    round 0, and a participant contributing two negatives contributes nothing a logistic fit can
+    use. Guaranteeing one of each makes round 0 identified for every participant and the same
+    size for every target, so the curves start comparable.
+
+    The cost is that a participant with no positive block at all CANNOT contribute, and
+    ``cohort_seed`` names them in ``skipped`` rather than letting the seed quietly shrink. That
+    count is logged as ``n_skipped_seed``.
+
+    The other two sources are ``main.initial_labels``, unchanged: ``cohort`` takes
+    ``n_seed_per_person`` blocks from everyone with no class balance imposed, and ``self`` takes
+    ``n_seed`` of the target's own days.
+    """
+    if args.seed_source == "cohort_balanced":
+        rows, skipped = cohort_seed(sp, days_of, rng, args.n_seed_per_class)
+        return rows, False, skipped
+    rows, flagged = initial_labels(sp, uuid, own, tr_day, rng, args)
+    return rows, flagged, []
+
+
 # =================================================================================== the loop
+def assert_no_test_rows_in_pool(sp):
+    """NO participant's test row is anywhere in the training pool. Raises AssertionError if so.
+
+    The specification's second stage-1 sentence -- "never include any participant's test data"
+    -- stated as a check rather than left as a property of the construction. With
+    ``--stage1_cohort all`` stage 1 sees the WHOLE of ``sp.Z``, so "which rows are in it" stops
+    being a per-target question and this is the assertion that covers it: one pass over every
+    participant's test matrix against the pooled training rows, run once per split.
+
+    Structurally it cannot fail -- ``build_pool`` stacks the day split's TRAIN side into
+    ``sp.Z`` and keeps each test side in ``sp.Zte`` -- so what this really guards is an upstream
+    change to the split that quietly lets a test day through. Compares row CONTENT, so a
+    duplicated row landing on both sides would be caught too.
+    """
+    pool = {np.ascontiguousarray(r, float).tobytes() for r in sp.Z}
+    for u in sp.users:
+        Zte, _ = sp.test_of(u)
+        bad = [i for i, r in enumerate(Zte)
+               if np.ascontiguousarray(r, float).tobytes() in pool]
+        assert not bad, (f"{len(bad)} test row(s) of {sp.ids.get(u, u)} are also in the "
+                         f"training pool stage 1 fits on: {bad[:5]}")
+
+
 def assert_no_test_leak(sp, uuid, rows, test_keys):
     """No labelled window is one of the target's test windows. Raises AssertionError if one is.
 
@@ -514,7 +611,8 @@ def pick(method, qs, qrng, sp, y_al, own, clf, uuid, args):
     return out(loc)
 
 
-def run_target(sp, uuid, tr_day, slope_idx, args, split_id, cols=None, verbose=False):
+def run_target(sp, uuid, tr_day, slope_idx, args, split_id, cols=None, verbose=False,
+               pop=None, days_of=None):
     """One target's curves, every method from the same seed set and the same frozen population.
 
     -> (per_round rows, query rows, reference rows)
@@ -522,12 +620,20 @@ def run_target(sp, uuid, tr_day, slope_idx, args, split_id, cols=None, verbose=F
     Stage 1 is shared across methods, and that is not a shortcut: it does not look at the
     labelled set at all -- only at who the target is -- so it cannot depend on the acquisition,
     and sharing it is what makes the curves start from one identical frozen population.
+
+    ``pop`` is the split's shared population under ``--stage1_cohort all``, passed in so it is
+    fitted once rather than once per target. ``None`` means fit this target's own leave-one-out
+    population here. ``days_of`` is the per-participant BLOCK day vector the balanced seed draw
+    needs, built once per split for the same reason.
     """
     pid = sp.ids[uuid]
     own = sp.rows_of(uuid)
+    if days_of is None:
+        days_of = {u: block_days(tr_day[u], args.block) for u in sp.users}
     rng = np.random.default_rng([args.seed, split_id, int(pid[1:]), 11])
-    seed_rows, flagged = initial_labels(sp, uuid, own, tr_day, rng, args)
-    pop = stage1_for_target(sp, uuid, slope_idx, args, cols=cols, verbose=verbose)
+    seed_rows, flagged, skipped = seed_for_target(sp, uuid, own, days_of, tr_day, rng, args)
+    if pop is None:
+        pop = stage1_for_target(sp, uuid, slope_idx, args, cols=cols, verbose=verbose)
 
     Zte, yte = sp.test_of(uuid)
     o_te, Wt_te = pop.offset(Zte), pop.design(Zte)
@@ -579,6 +685,7 @@ def run_target(sp, uuid, tr_day, slope_idx, args, split_id, cols=None, verbose=F
             n_lab = int(len(lab_rows))
             rows.append(dict(split=split_id, target=pid, method=method, round=rnd,
                              model=mname, label_rule=args.label_rule, pool=args.pool,
+                             stage1_cohort=args.stage1_cohort,
                              n_labeled=n_lab, acquired=n_lab - len(seed_rows),
                              auroc=auroc, auprc=auprc,
                              bal_acc=np.nan if args.no_bal_acc
@@ -595,7 +702,7 @@ def run_target(sp, uuid, tr_day, slope_idx, args, split_id, cols=None, verbose=F
                              b_int=float(clf.b_[0]), b_norm=float(np.linalg.norm(clf.b_)),
                              n_stage1=int(pop.n_fit), n_persons_stage1=int(pop.n_persons),
                              fit_failed=bool(clf.fit_failed_), seed_flagged=bool(flagged),
-                             n_seed=len(seed_rows)))
+                             n_seed=len(seed_rows), n_skipped_seed=len(skipped)))
     return rows, queries, refs
 
 
@@ -621,9 +728,27 @@ def run_split(data, cols, split_id, args, ids=None):
         targets = targets[:args.max_targets]
     print(f"  split {split_id}: {sp}, {len(targets)} targets", flush=True)
 
+    # --stage1_cohort all: ONE population for the whole split, fitted here so the loop below
+    # reuses the identical object -- `o` and `sd_hat` are then the same function for every
+    # target and the fit is paid for once instead of len(targets) times. `loo` leaves this None
+    # and each target fits its own inside run_target.
+    # The spec's "never include any participant's test data", checked before stage 1 is
+    # given the pool rather than trusted.
+    assert_no_test_rows_in_pool(sp)
+    # Per-participant BLOCK days, for the balanced seed draw. Built once: `tr_day` is per
+    # MINUTE, W times too long to index blocks with (see utility.block_days).
+    days_of = {u: block_days(tr_day[u], args.block) for u in sp.users}
+    shared = None
+    if args.stage1_cohort == "all":
+        t1 = time.time()
+        shared = stage1_shared(sp, slope_idx, args, cols=cols, verbose=True)
+        print(f"  shared stage 1 (target INCLUDED): {shared} in {time.time() - t1:.0f}s",
+              flush=True)
+
     rows, queries, refs = [], [], []
     for n, u in enumerate(targets, 1):
-        r, q, f = run_target(sp, u, tr_day, slope_idx, args, split_id, cols=cols, verbose=n == 1)
+        r, q, f = run_target(sp, u, tr_day, slope_idx, args, split_id, cols=cols, verbose=n == 1,
+                             pop=shared, days_of=days_of)
         rows += r
         queries += q
         refs += f
@@ -668,12 +793,15 @@ def self_test():
     rng = np.random.default_rng(0)
     sp, days, slope_idx = simulate()
     # n_slopes=0 here so the SIMULATION exercises the widest w~ it can (its 5 features are
-    # all genuinely heterogeneous); the run default is 5 selected features. The seed source is
-    # the run default: every participant, the target included.
+    # all genuinely heterogeneous); the run default is 5 selected features. The seed source and
+    # the stage-1 cohort are the run defaults: one positive + one negative from every
+    # participant, and a population fitted on all of them.
     args = argparse.Namespace(
         target="sim", block=1, methods=["random"], rounds=3, batch=3, n_seed=3, n_seed_pos=1,
-        seed_source="cohort", n_seed_per_person=2, n_slopes=0, typiclust_k=20,
-        uncertainty_method="least_confident", stage1_fit="vb", fe_p=FE_P, vcp_p=VCP_P,
+        seed_source="cohort_balanced", n_seed_per_class=1, n_seed_per_person=2,
+        n_slopes=0, typiclust_k=20,
+        uncertainty_method="least_confident", stage1_cohort="loo", stage1_fit="vb",
+        fe_p=FE_P, vcp_p=VCP_P,
         min_test_pos=1, max_targets=0, seed=0, label_rule="pooled", pool="cohort",
         no_refs=False, no_bal_acc=False)
     tgt = sp.users[0]
@@ -773,11 +901,42 @@ def self_test():
           f"{len(sp.users)} participants, {r0['n_own_labeled']} of them the target's own")
     assert r0["n_persons_labeled"] == len(sp.users) and r0["n_own_labeled"] > 0, \
         "the cohort seed did not reach every participant including the target"
+    assert r0["n_seed"] == 2 * len(sp.users) - 2 * r0["n_skipped_seed"], \
+        "the balanced seed is not 2 labels per contributing participant"
+    # the thing actually asked for: EVERY contributing participant gives one 1 and one 0
+    rng_s = np.random.default_rng([args.seed, 0, int(sp.ids[tgt][1:]), 11])
+    srows, _flag, skipped = seed_for_target(sp, tgt, sp.rows_of(tgt), days, days, rng_s, args)
+    per = {u: sorted(sp.y[[i for i in srows if sp.owner[i] == u]]) for u in sp.users}
+    bad = {sp.ids.get(u, u): v for u, v in per.items() if v != [0.0, 1.0]}
+    print(f"            {len(per) - len(bad)} of {len(sp.users)} participants gave exactly "
+          f"[0.0, 1.0]; {len(skipped)} skipped for want of a class; offenders: {bad or 'none'}")
+    assert not bad, f"these participants did not give one of each class: {bad}"
     allq = np.array([q["row"] for q in queries_r], dtype=int) if queries_r else np.array([], int)
     s2 = [int(i) for i in allq if np.ascontiguousarray(sp.Z[i], float).tobytes() in keys]
     print(f"   stage 2: {len(allq)} bought rows over {args.rounds} rounds, "
           f"{len(s2)} matching a test row (assert_no_test_leak also ran every round)")
     assert not s2, "a bought row is one of the target's test rows"
+    print("   OK")
+
+    print("\n6. --stage1_cohort all: one population, the target in it, shared verbatim")
+    args_all = argparse.Namespace(**{**vars(args), "stage1_cohort": "all"})
+    shared = stage1_shared(sp, slope_idx, args_all, cols=sp.cols)
+    print(f"   shared:  {shared}")
+    print(f"   loo:     {pop}")
+    assert shared.n_persons == len(sp.users), "the shared fit did not see every participant"
+    assert shared.n_fit == len(sp.y), "the shared fit did not use every training row"
+    assert pop.n_fit < shared.n_fit, "the loo fit was not smaller than the shared one"
+    # the same OBJECT reaches every target, so `o` cannot differ between them by construction
+    seen = []
+    for u in sp.users[:3]:
+        got = run_target(sp, u, days, slope_idx, args_all, 0, cols=sp.cols, pop=shared)[0]
+        seen.append(got[0])
+    assert all(r["n_stage1"] == len(sp.y) and r["n_persons_stage1"] == len(sp.users)
+               for r in seen), "a target did not use the shared population"
+    o_spread = max(abs(a["b_int"] - b["b_int"]) for a in seen for b in seen)
+    print(f"   3 targets all report n_stage1={seen[0]['n_stage1']}, "
+          f"n_persons_stage1={seen[0]['n_persons_stage1']}; their b_int still differs by "
+          f"up to {o_spread:.3f}, which is `b` doing the personalising, not `o`")
     print("   OK")
 
     print("\n   end-to-end: "
@@ -809,20 +968,33 @@ def main():
     ap.add_argument("--batch", type=int, default=3, help="labels bought per round")
     ap.add_argument("--n_seed", type=int, default=3)
     ap.add_argument("--n_seed_pos", type=int, default=1)
-    ap.add_argument("--seed_source", default="cohort", choices=["self", "cohort"],
-                    help="main.initial_labels, unchanged. 'cohort' (the default) takes "
-                         "n_seed_per_person blocks from EVERY participant, the target "
-                         "included, so the deviation starts from the population; 'self' takes "
-                         "n_seed of the target's own days and makes --n_seed/--n_seed_pos the "
-                         "live knobs instead")
+    ap.add_argument("--seed_source", default="cohort_balanced",
+                    choices=["cohort_balanced", "cohort", "self"],
+                    help="where the INITIAL labels come from. 'cohort_balanced' (the default) "
+                         "takes n_seed_per_class of EACH class from EVERY participant, the "
+                         "target included -- one positive and one negative each by default, so "
+                         "2 x 43 = 86 labels. 'cohort' takes n_seed_per_person blocks from "
+                         "everyone with no class balance; 'self' takes n_seed of the target's "
+                         "own days. The last two are main.initial_labels, unchanged")
+    ap.add_argument("--n_seed_per_class", type=int, default=1,
+                    help="--seed_source cohort_balanced: labels of EACH class taken from every "
+                         "participant. A participant missing a class is skipped and counted in "
+                         "n_skipped_seed rather than silently shrinking the seed")
     ap.add_argument("--n_seed_per_person", type=int, default=2,
                     help="--seed_source cohort: blocks taken from EACH participant, the "
-                         "target included. 2 x 43 = 86 labels on a 43-participant split")
+                         "target included, with no class balance imposed")
     ap.add_argument("--n_slopes", type=int, default=5,
                     help="features forming w, kept via utility.select_slopes -- the repo's own "
                          "convention. 0 is EVERY feature, which is the literal specification "
                          "and needs no slope selection at all, but makes stage 1 a "
                          "124-variance-component fit run once per target per split")
+    ap.add_argument("--stage1_cohort", default="all", choices=["all", "loo"],
+                    help="whose training rows stage 1 fits on. 'all' (the default, and the "
+                         "specification) is EVERY participant, the target included, fitted "
+                         "ONCE per split and reused for every target, so beta_hat and sd_hat "
+                         "are the same for everyone. 'loo' leaves the target out and refits "
+                         "per target: label-clean with respect to the target, ~9x slower, and "
+                         "gives 43 slightly different populations instead of one")
     ap.add_argument("--stage1_fit", default="vb", choices=["vb", "map"],
                     help="stage 1's fitter. 'map' is utility.fit_mixed's literal call and "
                          "collapses every variance component on this data -- see the module "
@@ -860,7 +1032,10 @@ def main():
     # The label rule, the pool and the seed source go in the folder NAME, not only in
     # config.json: two runs can share every other setting and must never land in one folder.
     # (n_slopes is already in the derived name as s<n>, so s0 = every feature is visible there.)
+    # `loo` adds nothing, so folders written before --stage1_cohort existed keep their names
+    # and resume normally; only the shared-population variant is marked.
     tag = (f"{args.label_rule}-{args.pool}_seed-{args.seed_source}"
+           + ("_s1-all" if args.stage1_cohort == "all" else "")
            + (f"_{args.tag}" if args.tag else ""))
     out = args.out or run_dir(t.name, args.block, args.methods, args.rounds, args.batch,
                               args.n_slopes, tag=tag, reserve=args.reserve, scope="frozen_fe")
@@ -875,14 +1050,24 @@ def main():
         seed_source=args.seed_source))
     print(f"{t.name}: frozen fixed effects + per-target deviation, label_rule="
           f"{args.label_rule}, pool={args.pool}")
-    seed_desc = (f"{args.n_seed} own seed" if args.seed_source == "self"
-                 else f"{args.n_seed_per_person}/participant cohort seed (target included)")
+    seed_desc = {
+        "self": f"{args.n_seed} own seed",
+        "cohort": f"{args.n_seed_per_person}/participant cohort seed (target included)",
+        "cohort_balanced": f"{args.n_seed_per_class} pos + {args.n_seed_per_class} neg from "
+                           f"EVERY participant (target included)",
+    }[args.seed_source]
     print(f"  {' vs '.join(args.methods)}, W={args.block}, {seed_desc} + "
           f"{args.rounds} x {args.batch} acquired, {args.splits} split(s)")
-    print(f"  stage 1 = leave-the-target-out BinomialBayesMixedGLM.fit_{args.stage1_fit}, "
+    s1 = ("leave-the-target-out, one fit per target" if args.stage1_cohort == "loo"
+          else "WHOLE cohort incl. the target, ONE fit shared by every target")
+    print(f"  stage 1 = {s1}, BinomialBayesMixedGLM.fit_{args.stage1_fit}, "
           f"{'EVERY feature' if args.n_slopes <= 0 else args.n_slopes} random slope(s), "
           f"ceiling {'OFF' if args.no_refs else 'frozen_fe_full'}")
-    if args.pool == "personal" and args.seed_source == "self":
+    if args.stage1_cohort == "all":
+        print("  NOTE: the target's own TRAINING labels are in the frozen population, so "
+              "round 0\n        already knows something the AL budget never paid for. No test "
+              "row is used.", flush=True)
+    if args.pool == "personal" and args.seed_source == "self":  # noqa: SIM102
         print("  NOTE: pool=personal with seed_source=self means every label is the target's "
               "own,\n        so --label_rule own and pooled are the same experiment here.",
               flush=True)

@@ -8,6 +8,7 @@
 #   TARGET=walking BLOCK=5 ./cluster/submit_frozen_fe.sh         # any setting below is an env var
 #   N_SLOPES=0 TIME=0-12:00 ./cluster/submit_frozen_fe.sh        # every feature a random slope
 #   MAX_TARGETS=2 N_SPLITS=1 TAG=smoke ./cluster/submit_frozen_fe.sh   # check it runs, cheaply
+#   STAGE1_COHORT=all TIME=0-01:00 ./cluster/submit_frozen_fe.sh  # one shared frozen population
 #
 # With no argument it submits itself once per (rule, pool); SLURM then re-enters it with those
 # two as $1 $2. Each configuration gets its own run folder, derived by paths.run_id from the
@@ -44,12 +45,20 @@ BATCH=${BATCH:-3}
 # 5 selected features carry a random slope (the repo's convention). 0 is every feature -- the
 # literal specification, and a far slower stage 1: raise TIME with it.
 N_SLOPES=${N_SLOPES:-5}
-# The initial labelled set: N_SEED_PER_PERSON blocks from EVERY participant, the target
-# included. SEED_SOURCE=self switches to N_SEED of the target's own days instead.
-SEED_SOURCE=${SEED_SOURCE:-cohort}
+# The initial labelled set: N_SEED_PER_CLASS of EACH class from EVERY participant, the target
+# included -- one positive and one negative each by default. `cohort` drops the class balance,
+# `self` takes N_SEED of the target's own days instead.
+SEED_SOURCE=${SEED_SOURCE:-cohort_balanced}
+N_SEED_PER_CLASS=${N_SEED_PER_CLASS:-1}
 N_SEED_PER_PERSON=${N_SEED_PER_PERSON:-2}
 N_SEED=${N_SEED:-3}
 N_SEED_POS=${N_SEED_POS:-1}
+# Whose rows stage 1 fits on. `loo` is the specification: every participant except the
+# target, one fit per target, ~13 min per split. `all` includes the target, so beta_hat is the
+# same for everyone and is fitted ONCE per split -- minutes instead, at the price of the
+# target's own training labels being in the frozen population. Only `all` is marked in the
+# folder name (_s1-all), so loo folders keep the names they already have.
+STAGE1_COHORT=${STAGE1_COHORT:-all}
 # Stage 1's fitter. `map` is utility.fit_mixed's literal call and collapses every variance
 # component on this data (see frozen_fe_al.py's docstring) -- do not change this casually.
 STAGE1_FIT=${STAGE1_FIT:-vb}
@@ -89,7 +98,10 @@ if [ $# -eq 0 ]; then
     MSORT=$(printf '%s\n' $METHODS | sort | paste -sd- -)
     for rule in $RULES; do
         for pool in $POOLS; do
-            SUFFIX="${rule}-${pool}_seed-${SEED_SOURCE}${TAG:+_$TAG}"
+            # only `all` is marked, so loo folders keep the names they already have
+            S1=""
+            [ "$STAGE1_COHORT" = "all" ] && S1="_s1-all"
+            SUFFIX="${rule}-${pool}_seed-${SEED_SOURCE}${S1}${TAG:+_$TAG}"
             echo "sbatch -J ffe_${rule}-${pool} -t $TIME --mem=$MEM ${ARRAY} $0 ${rule} ${pool}" \
                 "-> results/${TARGET}/frozen_fe/${TARGET}_w${BLOCK}_${MSORT}_r${ROUNDS}x${BATCH}_s${N_SLOPES}_${SUFFIX}"
             [ "${DRY:-0}" = "1" ] || sbatch -J "ffe_${rule}-${pool}" -t "$TIME" --mem="$MEM" \
@@ -128,8 +140,10 @@ exec "$AL_PYTHON" -u frozen_fe_al.py \
     --rounds "$ROUNDS" --batch "$BATCH" \
     --n_slopes "$N_SLOPES" \
     --seed_source "$SEED_SOURCE" \
+    --n_seed_per_class "$N_SEED_PER_CLASS" \
     --n_seed_per_person "$N_SEED_PER_PERSON" \
     --n_seed "$N_SEED" --n_seed_pos "$N_SEED_POS" \
+    --stage1_cohort "$STAGE1_COHORT" \
     --stage1_fit "$STAGE1_FIT" \
     --fe_p "$FE_P" --vcp_p "$VCP_P" \
     --seed "$SEED" \
