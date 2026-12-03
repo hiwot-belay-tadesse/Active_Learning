@@ -329,6 +329,36 @@ def stage1_for_target(sp, uuid, slope_idx, args, cols=None, verbose=False):
                   fe_p=args.fe_p, vcp_p=args.vcp_p, cols=cols, verbose=verbose)
 
 
+def stage1_on_seed(sp, seed_rows, slope_idx, args, cols=None, verbose=False):
+    """``--stage1_cohort seed``: stage 1 on the SEED LABELS ONLY. -> :class:`Population`.
+
+    The frozen part is fitted on exactly the labels the experiment has paid for at round 0 --
+    under ``--seed_source cohort_balanced`` that is one positive and one negative from every
+    participant, 2 x 43 = 86 rows -- and nothing else. Then it is frozen, and every later round
+    moves only ``b``.
+
+    This is the design in which the AL budget is the ONLY thing that separates the arms.
+    ``all`` fits ``o`` on ~11,000 labels including the target's own, so round 0 already predicts
+    the target well and 30 more labels cannot add much; ``loo`` fits it on ~10,700 labels of the
+    other 42, which is weaker but still far more information than the loop ever buys. Here the
+    offset knows exactly what the seed knows.
+
+    The cost, and it is severe enough to state plainly: 86 rows for 125 fixed effects. The
+    model is underdetermined by a factor of about 1.5, so ``beta_hat`` is dominated by the
+    ``fe_p`` prior and the variance components rest on two rows per participant. Expect a weak,
+    shrunken offset -- that is the intended consequence (it leaves something for ``b`` to do),
+    but it also means ``o`` is a much noisier quantity than under ``all`` or ``loo``, and the
+    recorded ``n_stage1`` is what to check when reading these curves against those.
+
+    One fit PER TARGET, because the seed draw is per target (``run_target``'s rng is keyed by
+    participant), so the 43 offsets in a split differ. It is cheap: 86 rows rather than 11,000.
+    """
+    assert len(seed_rows), "stage1_cohort=seed needs a non-empty seed set"
+    rows = np.asarray(seed_rows, dtype=int)
+    return stage1(sp.Z[rows], sp.y[rows], sp.pid[rows], slope_idx, how=args.stage1_fit,
+                  fe_p=args.fe_p, vcp_p=args.vcp_p, cols=cols, verbose=verbose)
+
+
 def stage1_shared(sp, slope_idx, args, cols=None, verbose=False):
     """``--stage1_cohort all``: stage 1 on the WHOLE cohort, the target included.
 
@@ -633,7 +663,10 @@ def run_target(sp, uuid, tr_day, slope_idx, args, split_id, cols=None, verbose=F
     rng = np.random.default_rng([args.seed, split_id, int(pid[1:]), 11])
     seed_rows, flagged, skipped = seed_for_target(sp, uuid, own, days_of, tr_day, rng, args)
     if pop is None:
-        pop = stage1_for_target(sp, uuid, slope_idx, args, cols=cols, verbose=verbose)
+        # `seed` has to be fitted HERE rather than in run_split: the seed draw is per target.
+        pop = (stage1_on_seed(sp, seed_rows, slope_idx, args, cols=cols, verbose=verbose)
+               if args.stage1_cohort == "seed"
+               else stage1_for_target(sp, uuid, slope_idx, args, cols=cols, verbose=verbose))
 
     Zte, yte = sp.test_of(uuid)
     o_te, Wt_te = pop.offset(Zte), pop.design(Zte)
@@ -988,7 +1021,7 @@ def main():
                          "convention. 0 is EVERY feature, which is the literal specification "
                          "and needs no slope selection at all, but makes stage 1 a "
                          "124-variance-component fit run once per target per split")
-    ap.add_argument("--stage1_cohort", default="all", choices=["all", "loo"],
+    ap.add_argument("--stage1_cohort", default="all", choices=["all", "loo", "seed"],
                     help="whose training rows stage 1 fits on. 'all' (the default, and the "
                          "specification) is EVERY participant, the target included, fitted "
                          "ONCE per split and reused for every target, so beta_hat and sd_hat "
@@ -1035,7 +1068,7 @@ def main():
     # `loo` adds nothing, so folders written before --stage1_cohort existed keep their names
     # and resume normally; only the shared-population variant is marked.
     tag = (f"{args.label_rule}-{args.pool}_seed-{args.seed_source}"
-           + ("_s1-all" if args.stage1_cohort == "all" else "")
+           + ({"all": "_s1-all", "seed": "_s1-seed"}.get(args.stage1_cohort, ""))
            + (f"_{args.tag}" if args.tag else ""))
     out = args.out or run_dir(t.name, args.block, args.methods, args.rounds, args.batch,
                               args.n_slopes, tag=tag, reserve=args.reserve, scope="frozen_fe")
@@ -1058,7 +1091,8 @@ def main():
     }[args.seed_source]
     print(f"  {' vs '.join(args.methods)}, W={args.block}, {seed_desc} + "
           f"{args.rounds} x {args.batch} acquired, {args.splits} split(s)")
-    s1 = ("leave-the-target-out, one fit per target" if args.stage1_cohort == "loo"
+    s1 = ("the seed labels only, one fit per target" if args.stage1_cohort == "seed"
+          else "leave-the-target-out, one fit per target" if args.stage1_cohort == "loo"
           else "WHOLE cohort incl. the target, ONE fit shared by every target")
     print(f"  stage 1 = {s1}, BinomialBayesMixedGLM.fit_{args.stage1_fit}, "
           f"{'EVERY feature' if args.n_slopes <= 0 else args.n_slopes} random slope(s), "

@@ -9,6 +9,8 @@
 #   N_SLOPES=0 TIME=0-12:00 ./cluster/submit_frozen_fe.sh        # every feature a random slope
 #   MAX_TARGETS=2 N_SPLITS=1 TAG=smoke ./cluster/submit_frozen_fe.sh   # check it runs, cheaply
 #   STAGE1_COHORT=all TIME=0-01:00 ./cluster/submit_frozen_fe.sh  # one shared frozen population
+#   STAGE1_COHORT=seed ./cluster/submit_frozen_fe.sh   # freeze on the 86 seed labels alone, so
+#                                                      # the AL budget is all that separates arms
 #
 # With no argument it submits itself once per (rule, pool); SLURM then re-enters it with those
 # two as $1 $2. Each configuration gets its own run folder, derived by paths.run_id from the
@@ -98,9 +100,12 @@ if [ $# -eq 0 ]; then
     MSORT=$(printf '%s\n' $METHODS | sort | paste -sd- -)
     for rule in $RULES; do
         for pool in $POOLS; do
-            # only `all` is marked, so loo folders keep the names they already have
+            # mirrors frozen_fe_al.py's own folder tag: `loo` is unmarked so the folders
+            # written before --stage1_cohort existed keep their names, `all` and `seed` are
+            # marked so the three designs never land in the same directory
             S1=""
             [ "$STAGE1_COHORT" = "all" ] && S1="_s1-all"
+            [ "$STAGE1_COHORT" = "seed" ] && S1="_s1-seed"
             SUFFIX="${rule}-${pool}_seed-${SEED_SOURCE}${S1}${TAG:+_$TAG}"
             echo "sbatch -J ffe_${rule}-${pool} -t $TIME --mem=$MEM ${ARRAY} $0 ${rule} ${pool}" \
                 "-> results/${TARGET}/frozen_fe/${TARGET}_w${BLOCK}_${MSORT}_r${ROUNDS}x${BATCH}_s${N_SLOPES}_${SUFFIX}"
