@@ -9,6 +9,9 @@
 #   make dry_frozen                       print those sbatch lines, submit nothing
 #   make submit_personal                  personal_al.py to SLURM, one array task per split
 #   make dry_personal                     print that sbatch line, submit nothing
+#   make submit_pooled                    personal pool vs shared pool, one task per sensor
+#   make dry_pooled                       print those sbatch lines, submit nothing
+#   make smoke_pooled                     the same, 1 seed x 5 targets x Acc -- a cheap check
 #   make local                            the whole QUEUE in this shell (DRYRUN path)
 #   make dry                              print what would be submitted, submit nothing
 #   make refs RUN=<folder>                100%-label reference models for a finished run
@@ -245,6 +248,35 @@ dry_personal:
 	@echo '  -> results/$(TARGET)/personal/$(PNAME)/'
 	@echo '  -> after the array drains: $(PY) personal_reference.py --run results/$(TARGET)/personal/$(PNAME)'
 	@echo '  -> then: make reindex'
+
+# -------------------------------------------------------------- pooled_personalization
+# Personal pool vs shared pool: both arms buy the same k labels, one spending them on the target
+# and one anywhere in the cohort. The submit script owns the SLURM shape (one array task per
+# sensor setting, then an afterok finalize), so these targets only pass settings through -- every
+# variable it reads is an env var, which is why they are exported rather than passed as flags.
+PP_SETTINGS ?= Acc Gyro WAcc Loc Aud PS EF
+PP_SEEDS    ?= 20
+PP_CPUS     ?= 8
+PP_TIME     ?= 1-00:00
+PP_MEM      ?= 32000
+PP_ACQ      ?= random margin coreset typiclust probcover eer
+PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" SEEDS=$(PP_SEEDS) \
+	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM)
+
+submit_pooled:
+	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
+	$(PP_ENV) bash cluster/submit_pooled_personalization.sh
+
+dry_pooled:
+	@$(PP_ENV) DRY=1 bash cluster/submit_pooled_personalization.sh
+
+# One sensor, one seed, five targets: confirms ES_DATA_DIR, the env and the two arms in minutes
+# rather than finding out eight hours into the queue. Writes to a _smoke folder of its own, so
+# it cannot contaminate the real run.
+smoke_pooled:
+	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
+	$(PP_ENV) SETTINGS=Acc SEEDS=1 MAX_TARGETS=5 TAG=smoke \
+	  bash cluster/submit_pooled_personalization.sh
 
 # -------------------------------------------------------------- after a run
 # Jobs run with --no_index to keep concurrent writers off results/index.csv; this rebuilds it

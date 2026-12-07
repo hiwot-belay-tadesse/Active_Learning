@@ -250,6 +250,16 @@ def targets_and_sources(people, setting):
             list(el.loc[el.usable_as_source, "uuid"]), el)
 
 
+def canonical_ids(uuids, prefix="P"):
+    """{uuid: "P1", "P2", ...} in sorted-uuid order. -> dict
+
+    Numbered from the WHOLE cohort, not from whichever setting or run is in hand: Loc keeps only
+    5 eligible targets and Acc keeps 34, so numbering per figure would make "P3" a different
+    person in different panels. Sorting the uuids makes it reproducible without a stored map.
+    """
+    return {u: f"{prefix}{i + 1}" for i, u in enumerate(sorted(set(uuids)))}
+
+
 def derived_seed(*parts):
     """Deterministic seed from strings/ints. Python salts str hashing per process, so hash()
     here would make --resume stitch replicates from different distributions."""

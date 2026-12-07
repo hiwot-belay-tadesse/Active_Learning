@@ -34,25 +34,36 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.environ.get("PP_RESULTS_DIR") or os.path.join(HERE, "results")
 
 POOLS = ("personal", "global")
-ACQUISITIONS = ("random", "margin", "coreset")
+# main.py's pool strategies, minus the four `laplace*` arms: those score candidates under the
+# mixed-effects model's Laplace posterior (laplace_variance.LaplaceVarianceReduction) and have
+# no meaning for a plain sklearn LogisticRegression, which is the model this protocol fixes.
+ACQUISITIONS = ("random", "margin", "coreset", "typiclust", "probcover", "eer")
+NEEDS_CLF = {"margin", "eer"}
+# Per-strategy candidate budget. random/margin/coreset are linear in the candidate count;
+# typiclust clusters the matrix it is given and probcover builds a neighbourhood graph over it,
+# so both are superlinear and get a tighter cap. eer refits the model twice per candidate, so
+# SubSamplingWrapper cuts it again to EER_CANDIDATES inside the strategy.
+CAND_CAP = {"random": 20000, "margin": 20000, "coreset": 20000,
+            "typiclust": 4000, "probcover": 4000, "eer": 4000}
+EER_CANDIDATES = 50
+TYPICLUST_K = 20                # main.py's value; skactiveml's own default is 5
 BUDGETS = (0, 10, 20, 40, 80, 160)
 N_INIT = 10                     # labels to start with, counted in the budget
 BATCH = 10
 MAX_BUDGET = max(BUDGETS)
-# The personal pool is at most ~6800 rows, so this never binds there. The global pool is ~175k,
-# where ranking every candidate each round is the run's whole cost; subsampling candidates first
-# is the device main.py uses for `eer` (SubSamplingWrapper). The draw is seeded.
-MAX_CANDIDATES = 20000
+
 
 
 # --------------------------------------------------------------------------- acquisitions
 def build_strategy(name, seed):
-    """-> a scikit-activeml pool strategy.
+    """-> a scikit-activeml pool strategy, matching main.py's `build_strategy`.
 
-    RandomSampling and CoreSet read the pool's geometry only; UncertaintySampling needs a
-    classifier, which it fits itself on the matrix passed to ``query``.
+    Geometry-only: random, coreset, typiclust, probcover -- they never see the classifier.
+    Model-based: margin (UncertaintySampling) and eer, which fit the classifier themselves on
+    the matrix passed to ``query``.
     """
-    from skactiveml.pool import (CoreSet, RandomSampling,                    # noqa: PLC0415
+    from skactiveml.pool import (CoreSet, MonteCarloEER, ProbCover,          # noqa: PLC0415
+                                 RandomSampling, SubSamplingWrapper, TypiClust,
                                  UncertaintySampling)
     if name == "random":
         return RandomSampling(random_state=seed)
@@ -61,10 +72,30 @@ def build_strategy(name, seed):
         return CoreSet(random_state=seed)
     if name == "margin":
         return UncertaintySampling(method="margin_sampling", random_state=seed)
+    if name == "typiclust":
+        # skactiveml 1.0.1's TypiClust.query raises UnboundLocalError once every cluster holds a
+        # labelled sample. The repo already carries the fix (upstream's own fallback branch with
+        # cluster_id guarded); this is the one place this package reaches outside itself, and it
+        # degrades to an unpatched TypiClust rather than failing if the module is absent.
+        try:
+            import skactiveml_patch                                          # noqa: PLC0415
+            skactiveml_patch.apply()
+        except ImportError:
+            pass
+        return TypiClust(random_state=seed, k=TYPICLUST_K)
+    if name == "probcover":
+        # delta (the covering radius) is estimated from clustering purity; on a 16 %-positive
+        # target it can come out large enough to cover nearly everything, at which point the
+        # picks are close to random -- worth checking before reading much into a null result
+        return ProbCover(n_classes=2, random_state=seed)
+    if name == "eer":
+        # expected error reduction refits the model twice per candidate, so the raw criterion
+        # is ~2 x |pool| refits per round; SubSamplingWrapper draws EER_CANDIDATES first, which
+        # is the only thing that makes it runnable, and approximates it on that subsample
+        return SubSamplingWrapper(
+            query_strategy=MonteCarloEER(method="misclassification_loss", random_state=seed),
+            max_candidates=EER_CANDIDATES, random_state=seed)
     raise ValueError(f"unknown acquisition {name!r}")
-
-
-NEEDS_CLF = {"margin"}
 
 
 def query_matrix(X, rows):
@@ -83,16 +114,26 @@ def query_matrix(X, rows):
     return np.nan_to_num((X.astype(np.float64) - mu) / sd, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def ask(qs, name, Z, y_al, cand, take, seed, setting):
+def ask(qs, name, Z, y_full, lab, cand, take, seed, setting):
     """One batch of queries. -> row indices into Z.
 
-    `candidates` is given as indices rather than a matrix so the returned values index Z
-    directly, and so the subsample cap costs nothing on a personal pool.
+    The strategy is handed a BOUNDED view -- the labelled rows plus a seeded subsample of the
+    candidates -- rather than the whole pool. Passing `candidates` alone is not enough: coreset
+    and uncertainty are linear in the candidate count, but TypiClust clusters the X it is given
+    and ProbCover builds a neighbourhood graph over it, so a 166k-row global pool would be
+    quadratic. Restricting X bounds every strategy the same way, and on a personal pool (<=6.8k
+    rows) the cap never binds, so nothing there is approximated.
     """
     from skactiveml.classifier import SklearnClassifier                      # noqa: PLC0415
     rng = np.random.default_rng(seed)
-    if len(cand) > MAX_CANDIDATES:
-        cand = cand[rng.choice(len(cand), size=MAX_CANDIDATES, replace=False)]
+    cap = CAND_CAP.get(name, 20000)
+    if len(cand) > cap:
+        cand = cand[rng.choice(len(cand), size=cap, replace=False)]
+    lab = np.asarray(lab, int)
+    view = np.concatenate([lab, cand])          # labelled first, then candidates
+    y_view = np.full(len(view), np.nan)
+    y_view[:len(lab)] = y_full[lab].astype(float)
+    local = np.arange(len(lab), len(view))      # candidate positions inside the view
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if name in NEEDS_CLF:
@@ -100,9 +141,11 @@ def ask(qs, name, Z, y_al, cand, take, seed, setting):
             # the imputer/scaler of make_model would be a no-op on it.
             clf = SklearnClassifier(make_model(setting, seed).named_steps["lr"],
                                     classes=[0.0, 1.0], missing_label=np.nan)
-            return np.asarray(qs.query(X=Z, y=y_al, clf=clf, fit_clf=True,
-                                       candidates=cand, batch_size=take), int)
-        return np.asarray(qs.query(X=Z, y=y_al, candidates=cand, batch_size=take), int)
+            picked = qs.query(X=Z[view], y=y_view, clf=clf, fit_clf=True,
+                              candidates=local, batch_size=take)
+        else:
+            picked = qs.query(X=Z[view], y=y_view, candidates=local, batch_size=take)
+    return view[np.asarray(picked, int)]
 
 
 def seed_set(pool, y, rng, n_init=N_INIT, max_tries=1000):
@@ -245,9 +288,7 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
         cand = np.setdiff1d(pool, np.asarray(lab, int))
         if len(cand) == 0:
             break
-        y_al = np.full(len(yp), np.nan)
-        y_al[np.asarray(lab, int)] = yp[np.asarray(lab, int)].astype(float)
-        picked = ask(qs, acq, Z, y_al, cand, min(BATCH, n_cap - k),
+        picked = ask(qs, acq, Z, yp, lab, cand, min(BATCH, n_cap - k),
                      derived_seed("q", setting, target, acq, seed, pool_mode, k) % (2 ** 31),
                      setting)
         if len(picked) == 0:
@@ -407,7 +448,7 @@ def main(argv=None):
     ap.add_argument("--label", default=LABELS[0])
     ap.add_argument("--settings", nargs="+", default=list(SETTINGS))
     ap.add_argument("--acq", nargs="+", default=list(ACQUISITIONS))
-    ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--seeds", type=int, default=20)
     ap.add_argument("--first_seed", type=int, default=0)
     ap.add_argument("--max_targets", type=int, default=0, help="0 = every eligible target")
     ap.add_argument("--budgets", type=int, nargs="+", default=list(BUDGETS))

@@ -25,14 +25,16 @@ import matplotlib.pyplot as plt                                         # noqa: 
 import numpy as np                                                      # noqa: E402
 import pandas as pd                                                     # noqa: E402
 
-from .data import SETTINGS                                              # noqa: E402
+from .data import SETTINGS, canonical_ids                              # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIGURES = os.environ.get("PP_FIGURES_DIR") or os.path.join(HERE, "figures")
 
-# plots/palette.py METHOD_COLORS
-COL = {"random": "darkorange", "coreset": "seagreen", "margin": "steelblue"}
-ORDER = ("coreset", "margin", "random")        # the repo draws random last
+# plots/palette.py METHOD_COLORS, verbatim. `margin` IS skactiveml's UncertaintySampling, so it
+# takes the repo's `uncertainty` slot rather than inventing a hue.
+COL = {"random": "darkorange", "coreset": "seagreen", "margin": "steelblue",
+       "typiclust": "purple", "probcover": "dodgerblue", "eer": "magenta"}
+ORDER = ("coreset", "typiclust", "probcover", "eer", "margin", "random")  # random last, as the repo draws it
 LABEL = {"margin": "margin (uncertainty)"}
 CEIL_COL, CEIL_LS = "grey", "--"
 POOL_TITLE = {"personal": "personal pool - the target's own rows only",
@@ -86,30 +88,45 @@ def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, 
                             zorder=2)
     ax.axhline(0.5, color="mediumblue", lw=1.0, ls=":", zorder=1,
                label="chance (0.5)" if bold else None)
-    ax.set_title(title, fontsize=9, fontweight="bold" if bold else "normal")
+    ax.set_title(title, fontsize=9, fontweight="bold" if bold else "normal", pad=12)
     if sub_txt:
-        ax.text(0.5, 1.012, sub_txt, transform=ax.transAxes, ha="center", va="bottom",
+        # the 100%-label value, above the title rather than on top of it
+        ax.text(0.5, 1.015, sub_txt, transform=ax.transAxes, ha="center", va="bottom",
                 color=GREY, fontsize=8)
     ax.tick_params(labelsize=7)
     ax.grid(alpha=0.25, lw=0.4)
 
 
-def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, how="sd"):
+def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, how="sd",
+                ids=None, sort="id"):
     """One panel per target participant, for ONE pool of one sensor setting.
 
-    Panels are sorted by the best acquisition's final score, best first. The MEAN panel is drawn
-    first and in bold, as the repo's grids do, and is the only panel carrying legend handles.
+    `sort="id"` lays the panels out in participant order, so the same cell holds the same person
+    in every figure and P12 is findable without reading titles. `sort="score"` ranks them by the
+    best acquisition's final score instead, which groups the people the method works for -- handy
+    for reading one figure, useless for comparing two.
+
+    The MEAN panel is drawn first and in bold, as the repo's grids do, and is the only panel
+    carrying legend handles.
     """
     d = long[(long.setting == setting) & (long.pool == pool)]
     if d.empty:
         return None
+    # numbered over the whole cohort, so P7 is the same person in every figure
+    ids = ids if ids is not None else canonical_ids(long.target.unique())
     kmax = int(d.budget.max())
     acqs = [a for a in acqs if a in set(d.acquisition)]
     cl = (ceil[(ceil.setting == setting) & (ceil.pool == pool)].set_index("target")["bal_acc"]
           if ceil is not None and len(ceil) else pd.Series(dtype=float))
 
-    at_k = d[d.budget == kmax].groupby("target")["bal_acc"].max().sort_values(ascending=False)
-    targets = list(at_k.index)
+    at_k = d[d.budget == kmax].groupby("target")["bal_acc"].max()
+    if sort == "score":
+        targets = list(at_k.sort_values(ascending=False).index)
+    else:
+        # participant order: by the NUMBER in the canonical id, not its string form, so P9
+        # precedes P10 instead of following it
+        order = {u: i for i, u in enumerate(ids)}
+        targets = sorted(at_k.index, key=lambda u: order.get(u, 10 ** 6))
     fig, axes = _grid(len(targets) + 1, ncol=ncol)
 
     # average WITHIN a target first, then across targets: the band on the MEAN panel is the
@@ -125,7 +142,7 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
 
     for ax, t in zip(axes[1:], targets):
         c = cl.get(t, np.nan)
-        _panel(ax, d[d.target == t], c, t[:8],
+        _panel(ax, d[d.target == t], c, ids.get(t, t[:8]),
                f"{c:.2f}" if np.isfinite(c) else None, acqs=acqs, how=how, by="seeds")
     for i, ax in enumerate(axes[:len(targets) + 1]):
         if i % ncol == 0:
@@ -133,8 +150,6 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
         if i >= len(targets) + 1 - ncol:
             ax.set_xlabel("labels bought", fontsize=8)
 
-    fig.legend(handles, labels, fontsize=10, loc="upper center", ncol=len(labels),
-               frameon=False, bbox_to_anchor=(0.5, 0.995))
     extra = ""
     if pool == "global":
         ss = long[(long.setting == setting) & (long.pool == "global")
@@ -142,11 +157,22 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
         if np.isfinite(ss):
             extra = f" — {ss:.0%} of the budget was spent on the target's own rows"
     word = "SD" if how == "sd" else "SE"
-    fig.suptitle(f"{setting} — {POOL_TITLE[pool]}{extra}\n"
-                 f"panels sorted by best score at k={kmax}; grey dashed = 100% of that pool's "
-                 f"labels; band = ±1 {word} across seeds (MEAN panel: across participants)",
-                 fontsize=11, y=0.975, va="top")
-    fig.tight_layout(rect=(0, 0, 1, 0.94 if len(targets) > ncol else 0.86))
+    # The header is laid out in INCHES, not figure fractions: the grid is 1 row deep for Loc
+    # and 5 for Acc, so a fractional offset that clears the legend on one overlaps it on the
+    # other. Title, subtitle and legend each get a fixed band.
+    H = fig.get_figheight()
+    fig.text(0.012, 1 - 0.28 / H, f"{setting} — {POOL_TITLE[pool]}{extra}",
+             fontsize=12, fontweight="bold", ha="left", va="center")
+    fig.text(0.012, 1 - 0.55 / H,
+             f"panels in participant order; grey dashed = 100% of that pool's labels; "
+             f"band = ±1 {word} across seeds (MEAN panel: across participants)"
+             if sort == "id" else
+             f"panels sorted by best score at k={kmax}; grey dashed = 100% of that pool's "
+             f"labels; band = ±1 {word} across seeds (MEAN panel: across participants)",
+             fontsize=9, color=GREY, ha="left", va="center")
+    fig.legend(handles, labels, fontsize=10, loc="upper center", ncol=len(labels),
+               frameon=False, bbox_to_anchor=(0.5, 1 - 0.80 / H))
+    fig.tight_layout(rect=(0, 0, 1, 1 - 1.10 / H))
     path = path or os.path.join(FIGURES, f"person_{setting}_{pool}_{how}.png")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fig.savefig(path, dpi=160, facecolor="white", bbox_inches="tight")
@@ -154,9 +180,17 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     return path
 
 
-def run(out, figures=None, pools=("personal", "global"), how="sd"):
+def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id"):
     """One grid per (sensor setting, pool) present in the results."""
     long = pd.read_csv(os.path.join(out, "scores_long.csv"))
+    # the map covers every participant that carries the label, not just this run's targets, so
+    # the numbering survives adding EF or a setting with fewer eligible targets
+    el_path = os.path.join(out, "participants.csv")
+    pool_ids = (pd.read_csv(el_path).uuid.unique() if os.path.exists(el_path)
+                else long.target.unique())
+    ids = canonical_ids(pool_ids)
+    pd.DataFrame({"participant": list(ids.values()), "uuid": list(ids)}).to_csv(
+        os.path.join(out, "participant_ids.csv"), index=False)
     cpath = os.path.join(out, "ceilings.csv")
     ceil = pd.read_csv(cpath) if os.path.exists(cpath) else None
     made = []
@@ -164,7 +198,7 @@ def run(out, figures=None, pools=("personal", "global"), how="sd"):
         for pool in pools:
             # each model's figures live in its own subfolder, beside its scores and ceiling
             fdir = figures or os.path.join(out, pool, "figures")
-            p = person_grid(long, st, pool, ceil, how=how,
+            p = person_grid(long, st, pool, ceil, how=how, ids=ids, sort=sort,
                             path=os.path.join(fdir, f"person_{st}_{how}.png"))
             if p:
                 made.append(p)
@@ -179,6 +213,8 @@ if __name__ == "__main__":
     ap.add_argument("--pools", nargs="+", default=["personal", "global"])
     ap.add_argument("--band", default="sd", choices=["sd", "se"],
                     help="sd = spread of the replicates (default); se = uncertainty of the mean")
+    ap.add_argument("--sort", default="id", choices=["id", "score"],
+                    help="panel order: participant id (default) or best final score")
     a = ap.parse_args()
-    for p in run(a.out, pools=a.pools, how=a.band):
+    for p in run(a.out, pools=a.pools, how=a.band, sort=a.sort):
         print(p)

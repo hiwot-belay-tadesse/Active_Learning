@@ -33,8 +33,10 @@ set -euo pipefail
 # ------------------------------------------------------------------ the experiment
 SETTINGS=${SETTINGS:-"Acc Gyro WAcc Loc Aud PS EF"}
 LABEL=${LABEL:-label:COMPUTER_WORK}
-ACQ=${ACQ:-"random margin coreset"}
-SEEDS=${SEEDS:-5}
+# main.py's pool strategies, minus the laplace* arms (they need the mixed-effects
+# Laplace posterior, which this protocol's plain LogisticRegression does not have)
+ACQ=${ACQ:-"random margin coreset typiclust probcover eer"}
+SEEDS=${SEEDS:-20}
 BUDGETS=${BUDGETS:-"0 10 20 40 80 160"}
 # 0 = every eligible target. Set it small (with TAG) to smoke-test a submission in minutes.
 MAX_TARGETS=${MAX_TARGETS:-0}
@@ -46,7 +48,10 @@ TAG=${TAG:-}
 CPUS=${CPUS:-8}
 # EF is 175 columns and condition B "full" fits on ~162k rows; it dominates the wall clock.
 # The single-sensor settings are closer to 20-40 min at CPUS=8.
-TIME=${TIME:-0-08:00}
+# 12 arms (2 pools x 6 acquisitions) x 20 seeds = 240 runs per target per setting, ~8x the
+# 3-acquisition/5-seed version, and typiclust/probcover/eer cost far more per round than the
+# first three. EF is the one to watch. Raise this rather than let the array wall-clock out.
+TIME=${TIME:-1-00:00}
 # Each joblib worker gets its own pickled copy of the cohort (~340 MB of float32 features across
 # all seven settings), plus the stacked source block for condition B "full".
 MEM=${MEM:-32000}
