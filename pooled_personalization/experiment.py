@@ -114,8 +114,17 @@ def query_matrix(X, rows):
     return np.nan_to_num((X.astype(np.float64) - mu) / sd, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def ask(qs, name, Z, y_full, lab, cand, take, seed, setting):
+def ask(name, Z, y_full, lab, cand, take, seed, setting):
     """One batch of queries. -> row indices into Z.
+
+    The strategy is REBUILT here, once per round, rather than created once and reused.
+    skactiveml's ProbCover caches state on its first query -- sized to that round's unlabelled
+    count -- and then applies a len(X) mask to it on the next call:
+        IndexError: boolean index did not match ... size 4010 ... boolean axis is 4020
+    (4010 unlabelled at round 1, 4020 rows in X at round 2). Every task runs every acquisition,
+    so that one stateful strategy killed the whole array. Constructing per round costs nothing
+    and removes the entire class of cross-round state; the seed varies with the round, so the
+    stateless strategies do not replay the same draw.
 
     The strategy is handed a BOUNDED view -- the labelled rows plus a seeded subsample of the
     candidates -- rather than the whole pool. Passing `candidates` alone is not enough: coreset
@@ -125,6 +134,7 @@ def ask(qs, name, Z, y_full, lab, cand, take, seed, setting):
     rows) the cap never binds, so nothing there is approximated.
     """
     from skactiveml.classifier import SklearnClassifier                      # noqa: PLC0415
+    qs = build_strategy(name, seed % (2 ** 31))
     rng = np.random.default_rng(seed)
     cap = CAND_CAP.get(name, 20000)
     if len(cand) > cap:
@@ -279,9 +289,6 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
             qlog.append(dict(setting=setting, target=target, acquisition=acq, seed=seed,
                              round=0, k_after=len(lab), owner=owner[i],
                              is_self=bool(owner[i] == target), y=int(yp[i]), source="seed"))
-    qs = build_strategy(acq, derived_seed("qs", setting, target, acq, seed, pool_mode)
-                        % (2 ** 31))
-
     while True:
         k = len(lab)
         acc, _, one = fit_score(setting, Xp[lab], yp[lab], Xte, yte, seed)
@@ -296,7 +303,7 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
         cand = np.setdiff1d(pool, np.asarray(lab, int))
         if len(cand) == 0:
             break
-        picked = ask(qs, acq, Z, yp, lab, cand, min(BATCH, n_cap - k),
+        picked = ask(acq, Z, yp, lab, cand, min(BATCH, n_cap - k),
                      derived_seed("q", setting, target, acq, seed, pool_mode, k) % (2 ** 31),
                      setting)
         if len(picked) == 0:
