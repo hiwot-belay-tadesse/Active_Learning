@@ -23,13 +23,13 @@ import matplotlib.pyplot as plt
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 import sys                                                               # noqa: E402
 sys.path.insert(0, REPO)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from paths import run_folders                                            # noqa: E402
+from palette import METHOD_COLORS                                        # noqa: E402
 
 # Fixed colours for the arms seen so far, so a figure keeps its colour coding between runs; any
 # method not listed is assigned from the tail of the palette in sorted order.
-COLOR = {"coreset": "#1f77b4", "probcover": "#2ca02c", "typiclust": "#9467bd",
-         "random": "#d62728", "laplace": "#000000", "laplace_pool": "#17becf",
-         "laplace_people": "#8c564b", "laplace_var": "#7f7f7f", "eer": "#e377c2"}
+COLOR = dict(METHOD_COLORS)
 SPARE = ["#bcbd22", "#393b79", "#637939", "#8c6d31", "#843c39"]
 LABEL = {"auroc": "AUROC", "auprc": "PR-AUC"}
 # Must match plots/per_person_grid.py: everything that has to agree before two folders may be
@@ -126,12 +126,19 @@ def main():
                     help="folder whose figures/ dir the PNGs are written to")
     ap.add_argument("--no_siblings", action="store_true",
                     help="plot only --out_run and the self-seeded run it was compared with")
+    ap.add_argument("--only", nargs="+", default=None,
+                    help="use exactly these run folders, skipping discovery")
+    ap.add_argument("--out_dir", default=None, help="write the PNGs here instead")
+    ap.add_argument("--prefix", default="repr_methods_curves")
     a = ap.parse_args()
 
     base = os.path.join(REPO, "results", a.target)
-    pinned = [resolve(a.target, a.out_run),
-              resolve(a.target, "computer_work_w15_coreset-probcover-random_r10x3_s5")]
-    groups = collect(a.target, a.no_siblings, pinned)
+    if a.only:
+        groups = collect(a.target, True, [os.path.abspath(d) for d in a.only])
+    else:
+        pinned = [resolve(a.target, a.out_run),
+                  resolve(a.target, "computer_work_w15_coreset-probcover-random_r10x3_s5")]
+        groups = collect(a.target, a.no_siblings, pinned)
     if not groups:
         raise SystemExit(f"no runs with per-round output under {base}")
     # cohort panel first, self second, so the figure reads left-to-right as "more seed labels"
@@ -162,8 +169,8 @@ def main():
         fig.suptitle(f"Personalised AL on {a.target.upper()}: acquisitions x seeding",
                      fontsize=11)
         fig.tight_layout()
-        out = os.path.join(resolve(a.target, a.out_run), "figures",
-                           f"repr_methods_curves_{metric}.png")
+        out = os.path.join(a.out_dir or os.path.join(resolve(a.target, a.out_run), "figures"),
+                           f"{a.prefix}_{metric}.png")
         os.makedirs(os.path.dirname(out), exist_ok=True)
         fig.savefig(out, dpi=150, bbox_inches="tight")
         plt.close(fig)

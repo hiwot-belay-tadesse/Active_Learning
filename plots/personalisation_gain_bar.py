@@ -58,8 +58,19 @@ def main():
     ap.add_argument("--contains", default=None)
     ap.add_argument("--refs", default=None, help="reference_auroc.csv from another run")
     ap.add_argument("--global_model", default="global_sklearn",
-                    choices=["global_sklearn", "global_full", "global_prior"])
-    ap.add_argument("--mixed_model", default="mixed_full")
+                    help="the BASELINE model, subtracted from --mixed_model. Any model name "
+                         "the reference CSV holds; it is validated against the file rather "
+                         "than a fixed list, so personal_full or pooled_full work here too.")
+    ap.add_argument("--mixed_model", default="mixed_full",
+                    help="the model whose gain is drawn. Despite the name it is just "
+                         "`the model on the left of the minus sign` -- pass personal_full to "
+                         "ask what a per-person LR buys.")
+    ap.add_argument("--refs_b", default=None,
+                    help="a SECOND reference CSV supplying --global_model, for when the two "
+                         "models were written by different runs (personal_full lives in the "
+                         "personal run, pooled_full in the pooled-LR run). The two files must "
+                         "agree on n_test and n_pos_test for every shared (split, target) or "
+                         "the rows are not the same test set and the difference is refused.")
     ap.add_argument("--direction", default="mixed_minus_global",
                     choices=["mixed_minus_global", "global_minus_mixed"])
     ap.add_argument("--metric", default="auroc", choices=["auroc", "auprc"])
@@ -77,11 +88,30 @@ def main():
         raise SystemExit(f"no reference table at {rpath}; run reference_models.py first")
 
     R = pd.read_csv(rpath)
+    if a.refs_b:
+        B = pd.read_csv(a.refs_b)
+        # The bars are a PAIRED difference, so the two files have to score the same test rows.
+        # n_test and n_pos_test are the cheap fingerprint of that: same counts on every shared
+        # (split, target) means the same split function ran with the same seed and block.
+        key = ["split", "target"]
+        chk = (R.drop_duplicates(key).set_index(key)[["n_test", "n_pos_test"]]
+                .join(B.drop_duplicates(key).set_index(key)[["n_test", "n_pos_test"]],
+                      how="inner", suffixes=("_a", "_b")))
+        bad = chk[(chk.n_test_a != chk.n_test_b) | (chk.n_pos_test_a != chk.n_pos_test_b)]
+        if len(bad):
+            raise SystemExit(f"{a.refs_b} does not score the same test rows as {rpath}: "
+                             f"{len(bad)} of {len(chk)} (split, target) cells disagree on "
+                             f"n_test/n_pos_test -- the two runs were not split alike, so a "
+                             f"paired difference would be meaningless")
+        print(f"second reference file: {a.refs_b}\n  test rows match on all {len(chk)} "
+              f"shared (split, target) cells")
+        R = pd.concat([R, B[B.model == a.global_model]], ignore_index=True)
     have = set(R.model)
     for m in (a.mixed_model, a.global_model):
         if m not in have:
             raise SystemExit(f"{m!r} not in {rpath} (has {sorted(have)}); "
-                             f"reference_models.py writes global_sklearn only on a recent run")
+                             f"pass --refs_b <other run>/analysis/reference_auroc.csv if it "
+                             f"was written by a different run")
 
     # Difference per (target, split) FIRST, then summarise across splits. Differencing inside a
     # split keeps the comparison paired -- both models saw the same training rows and are scored

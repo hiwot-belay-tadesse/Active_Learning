@@ -56,6 +56,9 @@ from matplotlib.ticker import FormatStrFormatter, MaxNLocator  # noqa: E402
 import numpy as np                                                       # noqa: E402
 import pandas as pd                                                      # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from palette import METHOD_COLORS                                        # noqa: E402
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from load_data import get_target, load                                   # noqa: E402
 from paths import RESULTS_ROOT, figure_path, run_folders, run_glob                              # noqa: E402
@@ -69,8 +72,7 @@ LABEL = {"laplace": "EU"}
 # seagreen, darkorange, dodgerblue, magenta) nor with the other references (crimson,
 # slategrey) or the mediumblue chance line.
 REFCOL = {"mixed_full": "crimson", "global_sklearn": "saddlebrown"}
-COL = {"laplace": "black", "eer": "magenta", "typiclust": "purple",
-       "coreset": "seagreen", "probcover": "dodgerblue", "random": "darkorange"}
+COL = dict(METHOD_COLORS)
 
 
 def _drop(Q, rules):

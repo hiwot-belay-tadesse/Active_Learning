@@ -1,9 +1,11 @@
-"""Turn the long score table into the five reported tables.
+"""Turn the long score table into the reported tables: shared pool against personal pool.
 
-Every comparison here is *paired*: a pooled condition is only ever compared with condition A
-on the same target, the same acquisition function, the same seed and the same budget, because
-the whole question is per participant. Averaging first and differencing second would hide the
-participants that sharing hurts, which is the thing being measured.
+Every comparison is paired -- same target, same sensor setting, same acquisition, same seed,
+same budget -- because the question is per participant. Averaging first and differencing second
+would hide the people for whom querying the cohort is worse than querying themselves.
+
+`gain` throughout means SHARED minus PERSONAL at the same budget. Both arms bought the same
+number of labels, so it is a like-for-like difference and not a head start.
 """
 import os
 
@@ -11,190 +13,215 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-from .conditions import MAIN_N, N_VALUES, VARIANTS
 from .data import SETTINGS
 
 KEY = ["setting", "target", "acquisition", "budget", "seed"]
-ARM = ["condition", "n_neighbors", "source_variant"]
-BASE = "A_individual"
+BASE = "personal"
 
 
-# ----------------------------------------------------------------- 2. per-target gain table
+# ----------------------------------------------------------------- per-target gain
 def gain_table(long):
-    """One row per (setting, target, arm, acquisition, budget): seed-mean gain over A and its
-    standard deviation across seeds.
-
-    The gain is differenced within a seed first. The sd is therefore the spread of the *paired
-    difference*, which is what tells you whether a negative gain for one participant is a real
-    loss or just seed noise.
-    """
-    a = (long[long.condition == BASE]
-         .set_index(KEY)["bal_acc"].rename("acc_A"))
-    p = long[long.condition != BASE].copy()
-    p = p.join(a, on=KEY)
-    p["gain"] = p.bal_acc - p.acc_A
-    g = (p.groupby(["setting", "target", *ARM, "acquisition", "budget"], dropna=False)
-          .agg(acc=("bal_acc", "mean"), acc_A=("acc_A", "mean"),
-               gain_mean=("gain", "mean"), gain_sd=("gain", "std"),
-               n_seeds=("gain", "size"), n_source_rows=("n_source_rows", "mean"),
+    """One row per (setting, target, acquisition, budget): seed-mean gain and its sd."""
+    a = long[long.pool == BASE].set_index(KEY)["bal_acc"].rename("acc_personal")
+    s = long[long.pool == "shared"].join(a, on=KEY)
+    s["gain"] = s.bal_acc - s.acc_personal
+    g = (s.groupby(["setting", "target", "acquisition", "budget"], dropna=False)
+          .agg(acc_shared=("bal_acc", "mean"), acc_personal=("acc_personal", "mean"),
+               gain_mean=("gain", "mean"), gain_sd=("gain", "std"), n_seeds=("gain", "size"),
+               self_share=("self_share", "mean"), n_from_target=("n_from_target", "mean"),
                n_test=("n_test", "first"), n_test_pos=("n_test_pos", "first"))
           .reset_index())
     g["gain_sd"] = g.gain_sd.fillna(0.0)
-    # a loss that is larger than this participant's own seed-to-seed spread is not noise
+    # a loss bigger than this participant's own seed-to-seed spread is not noise
     g["real_loss"] = (g.gain_mean < 0) & (g.gain_mean.abs() > g.gain_sd)
     return g
 
 
-# ----------------------------------------------------------------- 3. summary per setting
 def _wilcoxon(x):
-    """Signed-rank p-value, or NaN when the test is not defined (n < 2 or all-zero diffs)."""
     x = np.asarray(x, float)
     x = x[np.isfinite(x)]
     if len(x) < 2 or np.allclose(x, 0):
         return np.nan, np.nan
     try:
-        s, p = wilcoxon(x, zero_method="wilcox", alternative="two-sided")
-        return float(s), float(p)
+        st, p = wilcoxon(x, zero_method="wilcox", alternative="two-sided")
+        return float(st), float(p)
     except ValueError:
         return np.nan, np.nan
 
 
 def summary(long, gains=None):
-    """Per (setting, arm, acquisition, budget): the distribution of per-target gains.
+    """Per (setting, acquisition, budget): the distribution of per-target gains.
 
-    `share_negative` is the fraction of target participants whom this pooled condition makes
-    worse; `share_real_loss` is the fraction whose loss exceeds their own seed sd. Those two
-    columns, not the median, are the answer to "does pooling hurt anyone".
+    `share_negative` is the fraction of targets the shared pool made worse; `share_real_loss`
+    the fraction whose loss exceeds their own seed sd. Those columns, not the median, are the
+    answer to "does querying the cohort hurt anyone".
     """
     g = gain_table(long) if gains is None else gains
     rows = []
-    for keys, sub in g.groupby(["setting", *ARM, "acquisition", "budget"], dropna=False):
-        s, p = _wilcoxon(sub.gain_mean)
-        rows.append(dict(zip(["setting", *ARM, "acquisition", "budget"], keys),
+    for keys, sub in g.groupby(["setting", "acquisition", "budget"], dropna=False):
+        st, p = _wilcoxon(sub.gain_mean)
+        rows.append(dict(zip(["setting", "acquisition", "budget"], keys),
                          n_targets=len(sub), mean_gain=sub.gain_mean.mean(),
                          median_gain=sub.gain_mean.median(), worst_gain=sub.gain_mean.min(),
                          best_gain=sub.gain_mean.max(),
                          share_negative=float((sub.gain_mean < 0).mean()),
                          share_real_loss=float(sub.real_loss.mean()),
-                         wilcoxon_stat_vs_A=s, wilcoxon_p_vs_A=p,
-                         mean_acc=sub.acc.mean(), mean_acc_A=sub.acc_A.mean()))
-    return pd.DataFrame(rows).sort_values(
-        ["setting", "budget", "condition", "n_neighbors", "source_variant", "acquisition"]
-    ).reset_index(drop=True)
+                         wilcoxon_stat=st, wilcoxon_p=p,
+                         mean_acc_shared=sub.acc_shared.mean(),
+                         mean_acc_personal=sub.acc_personal.mean(),
+                         mean_self_share=sub.self_share.mean()))
+    return pd.DataFrame(rows).sort_values(["setting", "budget", "acquisition"]
+                                          ).reset_index(drop=True)
 
 
-def c_vs_d(long, gains=None):
-    """C (similar donors) against D (random donors), paired per target at the same N and variant.
+def self_share_table(long):
+    """How often the shared arm came back to the target, per setting / acquisition / budget.
 
-    This is the test that isolates the value of the *similarity measure* rather than the value
-    of pooling: both arms hand the model the same number of donors and the same number of
-    labels, and differ only in how the donors were chosen.
+    The null expectation is the target's share of the shared pool: if the acquisition were
+    indifferent it would buy the target's rows at roughly that rate. Anything above it is the
+    acquisition preferring the target's own data without being told to.
     """
-    g = gain_table(long) if gains is None else gains
-    idx = ["setting", "target", "n_neighbors", "source_variant", "acquisition", "budget"]
-    c = g[g.condition == "C_similar"].set_index(idx)["acc"]
-    d = g[g.condition == "D_random"].set_index(idx)["acc"]
-    j = pd.concat([c.rename("acc_C"), d.rename("acc_D")], axis=1, join="inner").reset_index()
-    j["diff_C_minus_D"] = j.acc_C - j.acc_D
-    rows = []
-    for keys, sub in j.groupby(["setting", "n_neighbors", "source_variant", "acquisition",
-                                "budget"], dropna=False):
-        s, p = _wilcoxon(sub.diff_C_minus_D)
-        rows.append(dict(zip(["setting", "n_neighbors", "source_variant", "acquisition",
-                              "budget"], keys),
-                         n_targets=len(sub), mean_diff=sub.diff_C_minus_D.mean(),
-                         median_diff=sub.diff_C_minus_D.median(),
-                         share_C_better=float((sub.diff_C_minus_D > 0).mean()),
-                         wilcoxon_stat=s, wilcoxon_p=p))
-    return pd.DataFrame(rows).sort_values(["setting", "budget", "n_neighbors",
-                                           "source_variant", "acquisition"]).reset_index(drop=True)
+    s = long[(long.pool == "shared") & (long.budget > 0)]
+    if s.empty:
+        return pd.DataFrame()
+    return (s.groupby(["setting", "acquisition", "budget"])
+             .agg(self_share=("self_share", "mean"), self_share_sd=("self_share", "std"),
+                  n_from_target=("n_from_target", "mean"), n_pool=("n_pool", "first"),
+                  n_targets=("target", "nunique")).reset_index())
 
 
-# ----------------------------------------------------------------- 4. crossover budget
+# ----------------------------------------------------------------- who supplied the labels
+def contributors(q, cumulative=True):
+    """Per (setting, target, acquisition, round): who the shared arm bought from.
+
+    Counts are pooled across seeds, so a donor that only wins under one seed does not read as
+    this target's supplier. `cumulative` counts every purchase up to and including the round,
+    which is what matters for "whose data is this model made of"; set it False for the marginal
+    picks of that round alone.
+
+    Reported per round: the top contributor and their share, the target's own share, and the
+    share held by the top three -- a concentration measure, because "one donor supplied 40 %"
+    and "forty donors supplied 1 % each" are different findings with the same mean.
+    """
+    if q is None or not len(q):
+        return pd.DataFrame(), pd.DataFrame()
+    g = ["setting", "target", "acquisition"]
+    rounds = sorted(q["round"].unique())
+    per_round, tops = [], []
+    for keys, sub in q.groupby(g, dropna=False):
+        for r in rounds:
+            part = sub[sub["round"] <= r] if cumulative else sub[sub["round"] == r]
+            if not len(part):
+                continue
+            c = part.owner.value_counts()
+            tot = int(c.sum())
+            self_n = int(c.get(keys[1], 0))
+            top_owner = c.index[0]
+            for owner, n in c.items():
+                per_round.append(dict(zip(g, keys), round=r, owner=owner, n=int(n),
+                                      share=n / tot, is_self=bool(owner == keys[1])))
+            tops.append(dict(zip(g, keys), round=r, n_labels=tot,
+                             top_owner=top_owner, top_n=int(c.iloc[0]),
+                             top_share=float(c.iloc[0] / tot),
+                             top_is_self=bool(top_owner == keys[1]),
+                             self_n=self_n, self_share=self_n / tot,
+                             top3_share=float(c.iloc[:3].sum() / tot),
+                             n_distinct_donors=int((c.index != keys[1]).sum())))
+    return pd.DataFrame(per_round), pd.DataFrame(tops)
+
+
+def contributor_summary(tops):
+    """Cohort view: per setting / acquisition / round, how concentrated the buying was."""
+    if tops is None or not len(tops):
+        return pd.DataFrame()
+    return (tops.groupby(["setting", "acquisition", "round"])
+                .agg(n_targets=("target", "nunique"), mean_self_share=("self_share", "mean"),
+                     share_top_is_self=("top_is_self", "mean"),
+                     mean_top_share=("top_share", "mean"),
+                     mean_top3_share=("top3_share", "mean"),
+                     mean_distinct_donors=("n_distinct_donors", "mean"),
+                     mean_labels=("n_labels", "mean")).reset_index())
+
+
 def crossover(long):
-    """The smallest budget at which the target's own labels alone match or beat the pooled arm.
+    """Smallest budget at which the personal pool matches or beats the shared pool.
 
-    "none" means pooling was still ahead at the largest budget tested -- i.e. within the range
-    of this experiment, that participant never stops benefiting from other people's labels.
-    Computed on seed-means, per target and arm.
+    "none" means the shared pool was still ahead at the largest budget tested -- within this
+    experiment's range, that participant never stops benefiting from being able to query others.
     """
-    m = (long.groupby(["setting", "target", *ARM, "acquisition", "budget"], dropna=False)
-             ["bal_acc"].mean().reset_index())
-    a = m[m.condition == BASE].set_index(
-        ["setting", "target", "acquisition", "budget"])["bal_acc"].rename("acc_A")
-    p = m[m.condition != BASE].join(a, on=["setting", "target", "acquisition", "budget"])
+    m = (long.groupby(["setting", "target", "pool", "acquisition", "budget"])["bal_acc"]
+             .mean().reset_index())
+    piv = m.pivot_table(index=["setting", "target", "acquisition", "budget"],
+                        columns="pool", values="bal_acc").reset_index()
+    if "shared" not in piv or BASE not in piv:
+        return pd.DataFrame()
     rows = []
-    for keys, sub in p.groupby(["setting", "target", *ARM, "acquisition"], dropna=False):
+    for keys, sub in piv.groupby(["setting", "target", "acquisition"]):
         sub = sub.sort_values("budget")
-        hit = sub[(sub.acc_A >= sub.bal_acc) & (sub.budget > 0)]
-        rows.append(dict(zip(["setting", "target", *ARM, "acquisition"], keys),
+        hit = sub[(sub[BASE] >= sub["shared"]) & (sub.budget > 0)]
+        rows.append(dict(zip(["setting", "target", "acquisition"], keys),
                          crossover_budget=int(hit.budget.iloc[0]) if len(hit) else -1,
                          crossover="none" if not len(hit) else str(int(hit.budget.iloc[0])),
                          max_budget=int(sub.budget.max())))
-    return pd.DataFrame(rows).sort_values(
-        ["setting", *ARM, "acquisition", "target"]).reset_index(drop=True)
+    return pd.DataFrame(rows).sort_values(["setting", "acquisition", "target"]
+                                          ).reset_index(drop=True)
 
 
-# ----------------------------------------------------------------- 6. participants per setting
 def participant_summary(el):
-    """Per sensor setting: how many participants were skipped and why, with the label counts."""
+    """Per sensor setting: how many participants were skipped and why."""
     el = el.copy()
     el["reason_kind"] = np.where(el.eligible_target, "eligible",
                                  el.reason.str.split(";").str[0].str.split("<").str[0].str.strip())
-    counts = (el.groupby(["setting", "reason_kind"]).size().rename("n_participants")
-                .reset_index())
+    counts = el.groupby(["setting", "reason_kind"]).size().rename("n_participants").reset_index()
     tot = el.groupby("setting").agg(n_carrying_label=("uuid", "size"),
                                     n_eligible=("eligible_target", "sum"),
                                     n_usable_as_source=("usable_as_source", "sum")).reset_index()
-    counts["n_skipped"] = counts.setting.map(
-        tot.set_index("setting").n_carrying_label - tot.set_index("setting").n_eligible)
     return counts.merge(tot, on="setting"), el
 
 
-# ----------------------------------------------------------------- 7. cross-sensor Table 2
-def table2(long, budgets=(20, 80), acq=None):
-    """Adaimi & Thomaz Table 2 layout: rows are conditions, columns are the seven sensor sets.
-
-    Reported once per acquisition function and once averaged over all three, so that no single
-    acquisition function has to stand in for the others.
-    """
-    d = long if acq is None else long[long.acquisition == acq]
-    d = d[d.budget.isin(budgets)]
-    d = d.assign(arm=d.condition + np.where(d.n_neighbors > 0, "_N" + d.n_neighbors.astype(str),
-                                            "") + np.where(d.source_variant == "none", "",
-                                                           "_" + d.source_variant))
-    t = (d.pivot_table(index="arm", columns=["budget", "setting"], values="bal_acc",
-                       aggfunc="mean"))
+def table2(long, budgets=(20, 80)):
+    """Adaimi & Thomaz Table 2 layout: rows are (pool, acquisition), columns the sensor sets."""
+    d = long[long.budget.isin(budgets)]
+    d = d.assign(arm=d.pool + " / " + d.acquisition)
+    t = d.pivot_table(index="arm", columns=["budget", "setting"], values="bal_acc",
+                      aggfunc="mean")
     cols = [(b, s) for b in budgets for s in SETTINGS if (b, s) in t.columns]
     return t.reindex(columns=pd.MultiIndex.from_tuples(cols, names=["budget", "setting"]))
 
 
-# ----------------------------------------------------------------- driver
-def run(out, long=None, el=None):
-    """Write every table into `out`. Reads scores_long.csv / participants.csv if not passed."""
+def run(out, long=None, el=None, q=None):
     long = pd.read_csv(os.path.join(out, "scores_long.csv")) if long is None else long
     el = pd.read_csv(os.path.join(out, "participants.csv")) if el is None else el
+    qpath = os.path.join(out, "queries_long.csv")
+    if q is None and os.path.exists(qpath):
+        q = pd.read_csv(qpath)
     g = gain_table(long)
     s = summary(long, g)
-    cd = c_vs_d(long, g)
+    ss = self_share_table(long)
     x = crossover(long)
     pc, el2 = participant_summary(el)
     g.to_csv(os.path.join(out, "gain_per_target.csv"), index=False)
     s.to_csv(os.path.join(out, "summary_by_setting.csv"), index=False)
-    cd.to_csv(os.path.join(out, "c_vs_d.csv"), index=False)
+    ss.to_csv(os.path.join(out, "self_share.csv"), index=False)
     x.to_csv(os.path.join(out, "crossover.csv"), index=False)
     pc.to_csv(os.path.join(out, "participants_by_setting.csv"), index=False)
     el2.to_csv(os.path.join(out, "participants.csv"), index=False)
-    for a in [None, *sorted(long.acquisition.unique())]:
-        t = table2(long, acq=a)
-        t.to_csv(os.path.join(out, f"table2_{a or 'all_acq'}.csv"))
+    t2 = table2(long)
+    t2.to_csv(os.path.join(out, "table2.csv"))
+    per_round, tops = contributors(q)
+    csum = contributor_summary(tops)
+    if len(tops):
+        per_round.to_csv(os.path.join(out, "contributors_per_round.csv"), index=False)
+        tops.to_csv(os.path.join(out, "top_contributor.csv"), index=False)
+        csum.to_csv(os.path.join(out, "contributor_summary.csv"), index=False)
     with open(os.path.join(out, "tables.txt"), "w") as f:
-        for name, t in [("TABLE 2 (mean balanced accuracy, all acquisitions)", table2(long)),
-                        ("SUMMARY (N=5, main setting)",
-                         s[(s.n_neighbors.isin([0, MAIN_N]))]),
-                        ("C vs D", cd[cd.n_neighbors == MAIN_N])]:
+        for name, t in [("TABLE 2 - mean balanced accuracy (shared vs personal pool)", t2),
+                        ("SUMMARY - shared minus personal, per target", s),
+                        ("SELF SHARE - how much of the shared budget went to the target", ss),
+                        ("WHO SUPPLIED THE LABELS - concentration per round", csum)]:
             f.write(f"\n{'=' * 100}\n{name}\n{'=' * 100}\n{t.to_string()}\n")
-    return dict(gain=g, summary=s, c_vs_d=cd, crossover=x, participants=pc, table2=table2(long))
+    return dict(gain=g, summary=s, self_share=ss, crossover=x, participants=pc, table2=t2,
+                contributors=per_round, top_contributor=tops, contributor_summary=csum)
 
 
 if __name__ == "__main__":
@@ -203,5 +230,4 @@ if __name__ == "__main__":
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     a = ap.parse_args()
-    r = run(a.out)
-    print(r["table2"].round(3).to_string())
+    print(run(a.out)["table2"].round(3).to_string())

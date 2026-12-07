@@ -28,6 +28,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt                                          # noqa: E402
 import numpy as np                                                       # noqa: E402
 import pandas as pd                                                      # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from palette import METHOD_COLORS                                        # noqa: E402
 from scipy.stats import spearmanr                                        # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,8 +41,7 @@ from preprocess_data import canonical_ids, prepare_one                   # noqa:
 
 ORDER = ["laplace", "eer", "typiclust", "coreset", "probcover", "random"]
 LABEL = {"laplace": "EU"}
-COL = {"laplace": "black", "typiclust": "purple", "coreset": "seagreen",
-       "probcover": "dodgerblue", "random": "darkorange", "eer": "magenta"}
+COL = dict(METHOD_COLORS)
 
 
 def split_half_rho(M, n=200, seed=0):

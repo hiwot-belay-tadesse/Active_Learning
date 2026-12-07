@@ -41,6 +41,14 @@ QUEUE = [
     ("typiclust", dict(split=list(range(N_SPLITS)), methods=["typiclust"])),
     ("coreset",   dict(split=list(range(N_SPLITS)), methods=["coreset"])),
     ("probcover", dict(split=list(range(N_SPLITS)), methods=["probcover"])),
+    # the same five arms at the 100-round budget; `rounds` overrides COMMON, and the folder
+    # name carries r100x3, so the two budgets cannot collide
+    ("random100",    dict(split=list(range(N_SPLITS)), methods=["random"], rounds=[100],
+                          refs=[1])),
+    ("eu100",        dict(split=list(range(N_SPLITS)), methods=["laplace"], rounds=[100])),
+    ("typiclust100", dict(split=list(range(N_SPLITS)), methods=["typiclust"], rounds=[100])),
+    ("coreset100",   dict(split=list(range(N_SPLITS)), methods=["coreset"], rounds=[100])),
+    ("probcover100", dict(split=list(range(N_SPLITS)), methods=["probcover"], rounds=[100])),
 ]
 
 # Random is its own entry: the seed set does not depend on the method list, so the gap is still
@@ -48,10 +56,11 @@ QUEUE = [
 # off the grid, passing the other runs through --also.
 
 # Shared settings. These must agree across entries you intend to compare on one grid.
-# seed_source="cohort" seeds from every participant; n_seed/n_seed_pos are then unused but kept
-# so switching back needs no edit.
+# seed_source="self" seeds each target from its OWN rows, so n_seed/n_seed_pos are what the seed
+# set is drawn with; "cohort" seeds from every participant instead and uses n_seed_per_person.
+# Both sets of keys are kept so switching between them needs no edit.
 COMMON = dict(target="computer_work", block=15, rounds=10, batch=3,
-              seed_source="cohort", n_seed_per_person=2,
+              seed_source="self", n_seed_per_person=2,
               n_seed=3, n_seed_pos=1, n_slopes=5, seed=0)
 
 

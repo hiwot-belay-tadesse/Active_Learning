@@ -1,8 +1,15 @@
 """Balanced accuracy for runs that finished before the metric existed -- no acquisition rerun.
 
     python bal_acc_backfill.py --run results/computer_work/global/computer_work_w15_random_r10x3_s5
+    python bal_acc_backfill.py --run results/computer_work/global_lr/<a selfseed-<arm> run>
     python bal_acc_backfill.py --run <folder> --stride 10        # a 101-round run, every 10th
     python bal_acc_backfill.py --run <folder> --merge            # fold the column into per_round
+
+Three estimators, picked from the run's own config.json: main.py's mixed effects, and the plain
+LogisticRegression of pooled_lr_al.py (cohort pool) and personal_al.py (the target's own pool).
+Each branch calls that script's own fit function rather than a copy of it. cohort_al.py and
+frozen_mixed_al.py runs are refused -- those write their references inline, and frozen_mixed_al.py
+is cheap enough to rerun.
 
 The metric cannot be recovered from a finished run's NUMBERS: ``per_round_split<k>.csv`` keeps
 AUROC, AUPRC and the test-set sizes, and balanced accuracy at the 0.5 threshold is not a function
@@ -94,15 +101,28 @@ def out_path(run, split_id, a, create=True):
     return os.path.join(dest_dir(run, a, create), f"bal_acc_split{split_id}.csv")
 
 
+# Which estimators this script can rebuild. main.py writes no `model` key at all, so None is
+# its signature; the two LR scripts name themselves. Anything else -- cohort_al.py's single
+# cohort model, frozen_mixed_al.py's frozen population -- is refused rather than approximated.
+SUPPORTED = {None: "mixed_effects", "mixed_effects": "mixed_effects",
+             "sklearn_logistic": "sklearn_logistic"}
+
+
 def run_config(run):
-    """-> the run's config as a Namespace, with the bookkeeping keys dropped."""
+    """-> (the run's config as a Namespace, which estimator it used)."""
     with open(os.path.join(run, "config.json")) as fh:
         cfg = json.load(fh)
-    if "model" in cfg and cfg["model"] != "mixed_effects":
-        raise SystemExit(f"{run} was not written by main.py (model={cfg['model']!r}); its "
-                         f"estimator is a different one, so replaying it here would score the "
-                         f"wrong model")
-    return argparse.Namespace(**{k: v for k, v in cfg.items() if not k.startswith("_")})
+    kind = SUPPORTED.get(cfg.get("model"))
+    if kind is None:
+        raise SystemExit(f"{run}: model={cfg.get('model')!r} is not one this script can refit. "
+                         f"It knows main.py's mixed effects and the sklearn LR of "
+                         f"pooled_lr_al.py and personal_al.py; replaying anything else here "
+                         f"would score the wrong model")
+    a = argparse.Namespace(**{k: v for k, v in cfg.items() if not k.startswith("_")})
+    # personal_al.py and pooled_lr_al.py seed from the target's own rows by the same recipe
+    # main.initial_labels calls "self", but need not have written the key
+    a.seed_source = getattr(a, "seed_source", None) or "self"
+    return a, kind
 
 
 def splits_on_disk(run):
@@ -113,14 +133,45 @@ def splits_on_disk(run):
     return sorted(ids("per_round") & ids("queries"))
 
 
-def replay_split(run, split_id, a, data, cols, ids, stride=1, tol=1e-9, verbose=True):
+def decider(kind, sp, cols, a):
+    """-> f(y_al, labelled, Zte, Xte) -> decision values, for whichever estimator ran.
+
+    Each branch calls the ORIGINAL script's own fit, not a local copy of it, so the replay
+    cannot drift from the run it is reproducing -- and the AUROC gate would catch it if it did.
+    """
+    if kind == "mixed_effects":
+        slope_idx = select_slopes(sp.Z, sp.y, sp.pid, a.n_slopes, cols, verbose=False)
+        Xclf = attach_person(sp.Z, sp.owner, sp.users)
+
+        def mixed(y_al, labelled, Zte, Xte):
+            clf = MixedEffectsClassifier(persons=sp.users, slope_idx=slope_idx, fe_p=a.fe_p,
+                                         vcp_p=a.vcp_p, classes=[0.0, 1.0],
+                                         missing_label=np.nan)
+            clf.fit(Xclf, y_al)
+            return clf.decision_function(Xte)
+        return mixed
+    if getattr(a, "pool", "cohort") == "target_only":
+        from personal_al import fit_lr                                   # noqa: PLC0415
+
+        def personal(y_al, labelled, Zte, Xte):
+            dec, _failed = fit_lr(sp.Z[labelled], sp.y[labelled], a)
+            return dec(Zte)
+        return personal
+    from pooled_lr_al import decide, fit_lr                              # noqa: PLC0415
+
+    def pooled(y_al, labelled, Zte, Xte):
+        clf, _failed = fit_lr(sp.Z[labelled], sp.y[labelled], a)
+        return decide(clf, Zte)
+    return pooled
+
+
+def replay_split(run, split_id, a, kind, data, cols, ids, stride=1, tol=1e-9, verbose=True):
     """Rebuild one split's labelled sets and score them. -> (frame, n_gate_failures)."""
     sp, ids, (tr_day, _) = prepare_one(data, cols, seed=split_id, W=a.block, ids=ids)
-    slope_idx = select_slopes(sp.Z, sp.y, sp.pid, a.n_slopes, cols, verbose=False)
+    decision = decider(kind, sp, cols, a)
     R = pd.read_csv(os.path.join(run, f"per_round_split{split_id}.csv"))
     Q = pd.read_csv(os.path.join(run, f"queries_split{split_id}.csv"))
     by_pid = {sp.ids[u]: u for u in sp.users}
-    Xclf = attach_person(sp.Z, sp.owner, sp.users)
     # Round 0 is always kept: it is the seed-only model every arm shares, and a curve with no
     # start is not readable. --stride thins what comes after.
     rounds = sorted(R["round"].unique())
@@ -141,19 +192,20 @@ def replay_split(run, split_id, a, data, cols, ids, stride=1, tol=1e-9, verbose=
         for method in dict.fromkeys(R.method):
             q = Q[(Q.target == pid) & (Q.method == method)]
             stored = R[(R.target == pid) & (R.method == method)].set_index("round")
+            # Both shapes of the same state: the mixed model takes the NaN-padded vector over
+            # the whole pool, the LR scripts take the row list they appended to. The list is
+            # built in the queries CSV's own order, which is the order they appended in.
             y_al = np.full(len(sp.y), np.nan)
             y_al[seed_rows] = sp.y[seed_rows]
+            labelled = list(seed_rows)
             for rnd in rounds:
                 if rnd > 0:                  # every round's labels, even a round not scored:
                     idx = q[q["round"] == rnd].row.values      # the set is cumulative
                     y_al[idx] = sp.y[idx]
+                    labelled += [int(i) for i in idx]
                 if rnd not in keep or rnd not in stored.index:
                     continue
-                clf = MixedEffectsClassifier(persons=sp.users, slope_idx=slope_idx, fe_p=a.fe_p,
-                                             vcp_p=a.vcp_p, classes=[0.0, 1.0],
-                                             missing_label=np.nan)
-                clf.fit(Xclf, y_al)
-                logit = clf.decision_function(Xte)
+                logit = decision(y_al, labelled, Zte, Xte)
                 auroc, _auprc = scores(yte, logit)
                 old = stored.loc[rnd]
                 d = float(abs(old.auroc - auroc)) if np.isfinite(old.auroc) else np.nan
@@ -203,7 +255,9 @@ def merge(run, splits, a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--run", required=True, help="a main.py run folder")
+    ap.add_argument("--run", required=True,
+                    help="a run folder from main.py, pooled_lr_al.py or personal_al.py; the "
+                         "estimator is read from its config.json")
     ap.add_argument("--splits", type=int, nargs="*", default=None,
                     help="split ids; default = every split with both CSVs on disk")
     ap.add_argument("--stride", type=int, default=1,
@@ -237,9 +291,11 @@ def main():
     if a.inplace:
         raise SystemExit("--inplace only means anything with --merge")
 
-    cfg = run_config(a.run)
+    cfg, kind = run_config(a.run)
     t = get_target(cfg.target)
-    print(f"{a.run}\n  {cfg.target}, W={cfg.block}, splits {splits}, stride {a.stride}\n"
+    print(f"{a.run}\n  {cfg.target}, W={cfg.block}, {kind}"
+          f"{'/' + cfg.pool if getattr(cfg, 'pool', None) else ''}"
+          f", splits {splits}, stride {a.stride}\n"
           f"  -> {dest_dir(a.run, a)}"
           + ("  (inside the run folder)" if a.in_run else "  (the run folder is not written to)"),
           flush=True)
@@ -251,7 +307,7 @@ def main():
         if a.resume and os.path.exists(dst):
             print(f"  split {k}: already written, skipping", flush=True)
             continue
-        B, bad = replay_split(a.run, k, cfg, data, cols, ids, a.stride, a.tol)
+        B, bad = replay_split(a.run, k, cfg, kind, data, cols, ids, a.stride, a.tol)
         B.to_csv(dst, index=False)
         total_bad += bad
         print(f"  split {k}: bal_acc {B.bal_acc.mean():.4f} over {len(B)} rows, "

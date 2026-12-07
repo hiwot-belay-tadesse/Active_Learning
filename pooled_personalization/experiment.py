@@ -1,329 +1,281 @@
-"""Pool-based active learning on ExtraSensory: does pooling other participants' labels help
-or hurt each target participant, compared with using only the target's own labels?
+"""Personal pool vs shared pool: where should a fixed annotation budget be spent?
 
-Leave-one-participant-out. Every participant is the target once; the others are sources. The
-answer is kept per target, never only averaged, because the averaged answer is exactly the one
-that hides a participant whom sharing makes worse.
+For one sensor setting and one target participant, buy k labels and train a model, then score it
+on that target's held-out days. Two arms, differing ONLY in where the k labels may come from:
 
-What is fixed in advance and never changed on the basis of a result: the 70/gap/test split, the
-30-positive eligibility floors, the budgets, the batch size, the neighbour counts (3, 5, 10, all
-reported side by side), the model, and the metric.
+    personal   the query pool is the target's own rows. k labels, all theirs.
+    shared     the query pool is every usable participant's rows, the target included. k labels,
+               bought wherever the acquisition function wants them.
+
+Both arms spend exactly the same number of labels, so the comparison is label-for-label fair and
+the question it answers is the annotation-budget one: is a person's own data worth more per
+label than the freedom to query anyone? `self_share` records how often the shared arm came back
+to the target on its own.
+
+Every result is kept per target participant, never only averaged: an average over people is
+exactly the summary that hides the people for whom sharing is worse.
+
+Acquisitions come from scikit-activeml (``skactiveml.pool``), as in main.py -- RandomSampling,
+CoreSet and UncertaintySampling(margin_sampling).
 """
 import argparse
 import os
 import time
-from functools import lru_cache
+import warnings
 
 import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
-from .acquisition import ACQ, ACQUISITIONS, MODEL_FREE, standardise_pool
-from .conditions import configs, donors, load_distance
-from .data import (EF, LABELS, SETTINGS, derived_seed, load_cohort, targets_and_sources)
-from .model import CHANCE, fit_model, fit_score
+from .data import LABELS, SETTINGS, derived_seed, load_cohort, targets_and_sources
+from .model import CHANCE, fit_score, make_model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.environ.get("PP_RESULTS_DIR") or os.path.join(HERE, "results")
-# Built by this subfolder's own similarity.py, from pool rows only and without reading a single
-# label. Self-contained on purpose: an earlier version pointed at a sibling experiment's output,
-# which made this run depend on a folder that could be deleted out from under it.
-DEFAULT_DISTANCE = os.path.join(HERE, "similarity", "mmd_global_combined.csv")
 
+POOLS = ("personal", "shared")
+ACQUISITIONS = ("random", "margin", "coreset")
 BUDGETS = (0, 10, 20, 40, 80, 160)
-N_INIT = 10                     # randomly chosen target labels to start, counted in the budget
+N_INIT = 10                     # randomly chosen labels to start, counted in the budget
 BATCH = 10
 MAX_BUDGET = max(BUDGETS)
+# The personal pool is at most ~6800 rows, so this never binds there. The shared pool is ~175k,
+# where ranking every candidate each round is the run's whole cost; subsampling candidates first
+# is the device main.py uses for `eer` (SubSamplingWrapper). The draw is seeded.
+MAX_CANDIDATES = 20000
 
 
-# --------------------------------------------------------------------------- query sequences
-def query_sequence(p, setting, acq, seed, max_k=MAX_BUDGET):
-    """The pool row indices a participant's *own* AL run would label, in order.
+# --------------------------------------------------------------------------- acquisitions
+def build_strategy(name, seed):
+    """-> a scikit-activeml pool strategy.
 
-    Two jobs in one function, deliberately: it is condition A's query order for a target, and it
-    is what each source contributes under the "budget-matched" variant (that source's first k
-    labels, chosen by the same acquisition function from its own pool). Both are the same object,
-    so they cannot drift apart.
+    RandomSampling and CoreSet read the pool's geometry only; UncertaintySampling needs a
+    classifier, which it fits itself on the matrix passed to ``query``.
     """
-    pool = p.idx(setting, "pool")
-    if len(pool) == 0:
-        return np.empty(0, int)
-    X = p.feats[setting]
-    rng = np.random.default_rng(derived_seed("init", setting, p.uuid, seed))
-    lab = list(rng.choice(pool, size=min(N_INIT, len(pool)), replace=False))
-    qrng = np.random.default_rng(derived_seed("query", setting, p.uuid, acq, seed))
-    Zs = standardise_pool(X, pool) if acq == "coreset" else None
-    while len(lab) < min(max_k, len(pool)):
-        cand = np.setdiff1d(pool, np.asarray(lab, int), assume_unique=False)
-        if len(cand) == 0:
-            break
-        model = None
-        if acq == "margin":
-            model, _ = fit_model(setting, X[lab], p.y[lab], seed)
-        take = min(BATCH, min(max_k, len(pool)) - len(lab))
-        sel = ACQ[acq](take, cand, qrng, model=model, Z=X, labeled=lab, Zs=Zs)
-        lab.extend(cand[np.asarray(sel, int)])
-    return np.asarray(lab, int)
+    from skactiveml.pool import (CoreSet, RandomSampling,                    # noqa: PLC0415
+                                 UncertaintySampling)
+    if name == "random":
+        return RandomSampling(random_state=seed)
+    if name == "coreset":
+        # k-centre greedy of Sener & Savarese (2018)
+        return CoreSet(random_state=seed)
+    if name == "margin":
+        return UncertaintySampling(method="margin_sampling", random_state=seed)
+    raise ValueError(f"unknown acquisition {name!r}")
 
 
-def all_query_sequences(people, setting, sources, seeds, acqs, n_jobs=1, verbose=False):
-    """{(uuid, acq, seed): ordered pool indices} for every usable source.
+NEEDS_CLF = {"margin"}
 
-    Computed once per sensor setting and reused for every target, since a source's own AL order
-    does not depend on who the target is.
+
+def query_matrix(X, rows):
+    """The matrix handed to the acquisition: standardised on `rows`, NaN filled, float64.
+
+    scikit-activeml rejects NaN in X, and every setting's EF matrix has it, so the strategies
+    cannot be given the raw features. Standardising on the POOL rows is label-free and
+    test-free, which is the property that matters: it is training-side data either way. It is
+    deliberately NOT the model's scaler -- the scoring model keeps the protocol's
+    fit-on-training-rows-only pipeline, and this matrix exists only to rank candidates.
     """
-    jobs = [(u, a, s) for u in sources for a in acqs for s in seeds]
-    if verbose:
-        print(f"  [{setting}] query sequences for {len(sources)} sources "
-              f"x {len(acqs)} acq x {len(seeds)} seeds = {len(jobs)}")
-    out = Parallel(n_jobs=n_jobs, prefer="processes" if n_jobs != 1 else "threads")(
-        delayed(query_sequence)(people[u], setting, a, s) for u, a, s in jobs)
-    return {j: o for j, o in zip(jobs, out)}
+    P = X[rows].astype(np.float64)
+    mu, sd = np.nanmean(P, axis=0), np.nanstd(P, axis=0)
+    mu = np.where(np.isfinite(mu), mu, 0.0)
+    sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, 1.0)
+    return np.nan_to_num((X.astype(np.float64) - mu) / sd, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-# --------------------------------------------------------------------------- source blocks
-def source_block(people, donor_ids, setting, orders, k, variant, acq, seed):
-    """-> (X, y) the source half of the training set.
+def ask(qs, name, Z, y_al, cand, take, seed, setting):
+    """One batch of queries. -> row indices into Z.
 
-    "matched": each source contributes its own first k labels, chosen by the same acquisition
-               function from its own pool -- so the pooled model sees k target labels and k
-               labels from each donor.
-    "full":    each source contributes its entire pool portion. Upper bound on sharing.
-    Only pool rows are ever taken, so no source's test portion can reach training.
+    `candidates` is given as indices rather than a matrix so the returned values index Z
+    directly, and so the subsample cap costs nothing on a personal pool.
     """
-    Xs, ys = [], []
-    for u in donor_ids:
+    from skactiveml.classifier import SklearnClassifier                      # noqa: PLC0415
+    rng = np.random.default_rng(seed)
+    if len(cand) > MAX_CANDIDATES:
+        cand = cand[rng.choice(len(cand), size=MAX_CANDIDATES, replace=False)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if name in NEEDS_CLF:
+            # Z is already standardised and finite, so the ranking model is the bare estimator;
+            # the imputer/scaler of make_model would be a no-op on it.
+            clf = SklearnClassifier(make_model(setting, seed).named_steps["lr"],
+                                    classes=[0.0, 1.0], missing_label=np.nan)
+            return np.asarray(qs.query(X=Z, y=y_al, clf=clf, fit_clf=True,
+                                       candidates=cand, batch_size=take), int)
+        return np.asarray(qs.query(X=Z, y=y_al, candidates=cand, batch_size=take), int)
+
+
+# --------------------------------------------------------------------------- the shared pool
+def build_shared_pool(people, members, setting):
+    """Every usable participant's POOL rows, stacked, for one sensor setting.
+
+    This is the shared arm's query pool: the acquisition may buy from anyone in it, the target
+    included, and the budget counts every purchase. No participant's test portion is ever a
+    candidate -- the target's least of all.
+    """
+    Xs, ys, own = [], [], []
+    for u in members:
         p = people[u]
-        if variant == "full":
-            idx = p.idx(setting, "pool")
-        else:
-            seq = orders[(u, acq, seed)]
-            idx = seq[:k]
+        idx = p.idx(setting, "pool")
         if len(idx) == 0:
             continue
         Xs.append(p.feats[setting][idx])
         ys.append(p.y[idx])
+        own.append(np.full(len(idx), u, dtype=object))
     if not Xs:
-        return np.empty((0, 0), np.float32), np.empty(0, int)
-    return np.vstack(Xs), np.concatenate(ys)
+        return None
+    X = np.vstack(Xs)
+    return dict(X=X, y=np.concatenate(ys), owner=np.concatenate(own),
+                Z=query_matrix(X, np.arange(len(X))))
 
 
 # --------------------------------------------------------------------------- the AL loop
-def run_al(people, target, setting, acq, seed, condition, n, variant, donor_ids, orders,
-           budgets=BUDGETS):
-    """One active-learning run: one target, one condition, one acquisition function, one seed.
+def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=BUDGETS,
+           log_queries=True):
+    """One run: one target, one pool, one acquisition, one seed.
 
-    Returns one record per scored budget. The initial 10 target labels depend only on
-    (setting, target, seed), so every condition starts from the same seed set and the per-target
-    gain B-A is a paired difference rather than a comparison of two different starting points.
+    -> (score records, query records). The second is the provenance log: one row per label
+    bought, carrying WHO it came from and in which round, so "whose data did this target end up
+    paying for" is answerable afterwards. Only the shared arm is logged -- in the personal arm
+    every purchase is the target's own by construction, so logging it would quadruple the file
+    to record a constant.
+
+    The initial N_INIT labels are drawn from whichever pool the arm uses -- the target's own for
+    `personal`, the whole cohort for `shared`. The two arms therefore do NOT share a starting
+    model, which is deliberate: the shared arm is meant to be a genuine cold start, not a
+    personal model with extras bolted on.
     """
     p = people[target]
     X, y = p.feats[setting], p.y
-    pool = p.idx(setting, "pool")
     test = p.idx(setting, "test")
     Xte, yte = X[test], y[test]
-    n_cap = min(MAX_BUDGET, len(pool))
 
-    # the target's own query order under this condition
-    if condition == "A_individual" or acq in MODEL_FREE:
-        # model-free acquisitions (and A, whose model is the personal one) have a query order
-        # that does not depend on the source labels, so it is the cached personal sequence
-        seq = orders.get((target, acq, seed))
-        if seq is None:
-            seq = query_sequence(p, setting, acq, seed)
+    if pool_mode == "shared":
+        if shared is None:
+            return [], []
+        Xp, yp = shared["X"], shared["y"]
+        Z = shared["Z"]
+        pool = np.arange(len(yp))
+        is_self = shared["owner"] == target
     else:
-        seq = None                               # margin under pooling: derived inside the loop
+        Xp, yp = X, y
+        pool = p.idx(setting, "pool")
+        Z = query_matrix(X, pool)
+        is_self = np.ones(len(yp), bool)
+    if len(pool) == 0:
+        return [], []
+    n_cap = min(MAX_BUDGET, len(pool))
+    owner = shared["owner"] if pool_mode == "shared" else None
+    qlog = []
 
-    base = dict(setting=setting, target=target, condition=condition, n_neighbors=n,
-                source_variant=variant, acquisition=acq, budget=None, seed=seed,
-                n_donors=len(donor_ids), n_pool=len(pool), n_test=len(test),
+    base = dict(setting=setting, target=target, pool=pool_mode, acquisition=acq, seed=seed,
+                budget=None, n_pool=len(pool), n_test=len(test),
                 n_test_pos=int((yte == 1).sum()), n_test_neg=int((yte == 0).sum()))
     rows = []
+    if 0 in budgets:            # no labels at all: no model, so chance by the protocol's rule
+        rows.append({**base, "budget": 0, "bal_acc": CHANCE, "n_train": 0, "one_class": True,
+                     "truncated": False, "self_share": np.nan, "n_from_target": 0})
 
-    # ---- k = 0: no target labels at all
-    if 0 in budgets:
-        Xs, ys = ((np.empty((0, X.shape[1]), np.float32), np.empty(0, int))
-                  if condition == "A_individual" or variant == "matched"
-                  else source_block(people, donor_ids, setting, orders, 0, variant, acq, seed))
-        acc, _, one = fit_score(setting, Xs, ys, Xte, yte, seed)
-        rows.append({**base, "budget": 0, "bal_acc": acc, "n_target_labels": 0,
-                     "n_source_rows": len(ys), "n_train": len(ys), "one_class": one,
-                     "truncated": False})
-
-    rng = np.random.default_rng(derived_seed("init", setting, target, seed))
+    rng = np.random.default_rng(derived_seed("init", setting, target, seed, pool_mode))
     lab = list(rng.choice(pool, size=min(N_INIT, len(pool)), replace=False))
-    qrng = np.random.default_rng(derived_seed("query", setting, target, acq, seed,
-                                              condition, n, variant))
-    Zs = standardise_pool(X, pool) if acq == "coreset" else None
+    keep_log = log_queries and pool_mode == "shared"
+    if keep_log:                        # round 0 is the seed draw, not an acquisition decision
+        for i in lab:
+            qlog.append(dict(setting=setting, target=target, acquisition=acq, seed=seed,
+                             round=0, k_after=len(lab), owner=owner[i],
+                             is_self=bool(owner[i] == target), y=int(yp[i]), source="seed"))
+    qs = build_strategy(acq, derived_seed("qs", setting, target, acq, seed, pool_mode)
+                        % (2 ** 31))
 
     while True:
         k = len(lab)
-        Xs, ys = source_block(people, donor_ids, setting, orders, k, variant, acq, seed)
-        if len(ys):
-            Xtr = np.vstack([Xs, X[lab]])
-            ytr = np.concatenate([ys, y[lab]])
-        else:
-            Xtr, ytr = X[lab], y[lab]
-        need_model = (k in budgets) or (acq == "margin" and k < n_cap)
-        acc, model, one = (fit_score(setting, Xtr, ytr, Xte, yte, seed)
-                           if need_model else (np.nan, None, False))
+        acc, _, one = fit_score(setting, Xp[lab], yp[lab], Xte, yte, seed)
         if k in budgets:
-            rows.append({**base, "budget": k, "bal_acc": acc, "n_target_labels": k,
-                         "n_source_rows": len(ys), "n_train": len(ytr), "one_class": one,
-                         "truncated": k > len(pool)})
+            n_self = int(is_self[np.asarray(lab, int)].sum())
+            rows.append({**base, "budget": k, "bal_acc": acc, "n_train": k, "one_class": one,
+                         "truncated": k > len(pool),
+                         "self_share": n_self / k if k else np.nan, "n_from_target": n_self})
         if k >= n_cap:
             break
         cand = np.setdiff1d(pool, np.asarray(lab, int))
         if len(cand) == 0:
             break
-        take = min(BATCH, n_cap - k)
-        if seq is not None:
-            lab = list(seq[:k + take])
-        else:
-            sel = ACQ[acq](take, cand, qrng, model=model, Z=X, labeled=lab, Zs=Zs)
-            lab.extend(cand[np.asarray(sel, int)])
+        y_al = np.full(len(yp), np.nan)
+        y_al[np.asarray(lab, int)] = yp[np.asarray(lab, int)].astype(float)
+        picked = ask(qs, acq, Z, y_al, cand, min(BATCH, n_cap - k),
+                     derived_seed("q", setting, target, acq, seed, pool_mode, k) % (2 ** 31),
+                     setting)
+        if len(picked) == 0:
+            break
+        if keep_log:
+            rnd = (k - N_INIT) // BATCH + 1
+            for i in picked:
+                qlog.append(dict(setting=setting, target=target, acquisition=acq, seed=seed,
+                                 round=rnd, k_after=k + len(picked), owner=owner[i],
+                                 is_self=bool(owner[i] == target), y=int(yp[i]),
+                                 source="query"))
+        lab.extend(int(i) for i in picked)
 
-    # budgets beyond the pool size: record the best the pool can do, flagged as truncated
-    done = {r["budget"] for r in rows}
+    done = {r["budget"] for r in rows}      # budgets past the pool size: flagged, not invented
     for b in budgets:
-        if b in done:
+        if b not in done:
+            rows.append({**base, **{kk: rows[-1][kk] for kk in
+                                    ("bal_acc", "n_train", "one_class", "self_share",
+                                     "n_from_target")},
+                         "budget": b, "truncated": True})
+    return rows, qlog
+
+
+def run_target(people, target, setting, seeds, acqs, shared=None, budgets=BUDGETS,
+               log_queries=True):
+    """Both pools x every acquisition x every seed, for one target. -> (scores, queries)."""
+    out, qs = [], []
+    for pool_mode in POOLS:
+        if pool_mode == "shared" and shared is None:
             continue
-        rows.append({**base, "budget": b, "bal_acc": rows[-1]["bal_acc"],
-                     "n_target_labels": len(lab), "n_source_rows": rows[-1]["n_source_rows"],
-                     "n_train": rows[-1]["n_train"], "one_class": rows[-1]["one_class"],
-                     "truncated": True})
-    return rows
-
-
-# --------------------------------------------------------------------------- per-target driver
-def run_target(people, target, setting, sources, D, seeds, acqs, orders, budgets=BUDGETS):
-    """Every (condition, n, variant, acquisition, seed) for one target participant."""
-    out = []
-    for condition, n, variant in configs():
         for seed in seeds:
-            rng = np.random.default_rng(derived_seed("donors", setting, target, condition, n,
-                                                     seed))
-            ids = donors(condition, target, sources, D, n or 1, rng)
             for acq in acqs:
-                out.extend(run_al(people, target, setting, acq, seed, condition, n, variant,
-                                  ids, orders, budgets))
-    return out
+                r, q = run_al(people, target, setting, acq, seed, pool_mode, shared, budgets,
+                              log_queries)
+                out.extend(r)
+                qs.extend(q)
+    return out, qs
 
 
-def run_setting(people, setting, D, seeds, acqs, max_targets=0, n_jobs=1, budgets=BUDGETS,
-                verbose=True):
-    """-> (long dataframe, eligibility table) for one sensor setting."""
+def run_setting(people, setting, seeds, acqs, max_targets=0, n_jobs=1, budgets=BUDGETS,
+                verbose=True, shared_pool=True, log_queries=True):
+    """-> (long dataframe, query log, eligibility table) for one sensor setting."""
     targets, sources, el = targets_and_sources(people, setting)
     if max_targets:
         targets = targets[:max_targets]
     if verbose:
         print(f"[{setting}] {len(targets)} eligible targets, {len(sources)} usable sources")
     if not targets:
-        return pd.DataFrame(), el
-    orders = all_query_sequences(people, setting, sources, seeds, acqs, n_jobs, verbose)
+        return pd.DataFrame(), pd.DataFrame(), el
+    shared = build_shared_pool(people, sources, setting) if shared_pool else None
+    if verbose and shared is not None:
+        print(f"  [{setting}] shared query pool: {len(shared['y'])} rows from "
+              f"{len(set(shared['owner']))} participants")
     t0 = time.time()
     chunks = Parallel(n_jobs=n_jobs, prefer="processes" if n_jobs != 1 else "threads")(
-        delayed(run_target)(people, t, setting, sources, D, seeds, acqs, orders, budgets)
+        delayed(run_target)(people, t, setting, seeds, acqs, shared, budgets, log_queries)
         for t in targets)
-    rows = [r for c in chunks for r in c]
+    rows = [r for c, _ in chunks for r in c]
+    qs = [q for _, c in chunks for q in c]
     if verbose:
-        print(f"[{setting}] {len(rows)} rows in {time.time() - t0:.1f}s")
-    return pd.DataFrame(rows), el
+        print(f"[{setting}] {len(rows)} score rows, {len(qs)} queries logged "
+              f"in {time.time() - t0:.1f}s")
+    return pd.DataFrame(rows), pd.DataFrame(qs), el
 
 
 # --------------------------------------------------------------------------- CLI
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--label", default=LABELS[0], help="target label column")
-    ap.add_argument("--settings", nargs="+", default=list(SETTINGS))
-    ap.add_argument("--acq", nargs="+", default=list(ACQUISITIONS))
-    ap.add_argument("--seeds", type=int, default=5)
-    ap.add_argument("--first_seed", type=int, default=0)
-    ap.add_argument("--max_targets", type=int, default=0, help="0 = every eligible target")
-    ap.add_argument("--budgets", type=int, nargs="+", default=list(BUDGETS))
-    ap.add_argument("--distance", default=DEFAULT_DISTANCE,
-                    help="one CSV used for every sensor setting (the protocol's choice), OR a "
-                         "directory of per-setting matrices named mmd_<Setting>_combined.csv")
-    ap.add_argument("--data_dir", default=None)
-    ap.add_argument("--limit_people", type=int, default=0, help="load only the first N files")
-    ap.add_argument("--jobs", type=int, default=1)
-    ap.add_argument("--out", default=None)
-    ap.add_argument("--resume", action="store_true",
-                    help="skip a sensor setting whose shard is already on disk")
-    ap.add_argument("--merge_only", action="store_true",
-                    help="concatenate the shards into scores_long.csv and stop")
-    ap.add_argument("--smoke", action="store_true",
-                    help="Acc only, 5 targets, 1 seed -- the protocol's pre-flight check")
-    a = ap.parse_args(argv)
-
-    if a.smoke:
-        a.settings, a.seeds, a.max_targets = ["Acc"], 1, 5
-        a.out = a.out or os.path.join(RESULTS, "smoke")
-
-    from .data import DATA_DIR
-    out = a.out or os.path.join(RESULTS, a.label.split(":")[-1].lower())
-    shards = os.path.join(out, "shards")
-    os.makedirs(shards, exist_ok=True)
-
-    if a.merge_only:
-        return merge(out)
-
-    per_setting = os.path.isdir(a.distance)
-    if not os.path.exists(a.distance):
-        raise SystemExit(
-            f"no distance matrix at {a.distance}\n"
-            f"conditions C and D rank donors with it; build it first (about 3 minutes):\n"
-            f"    python -m pooled_personalization.similarity")
-    people = load_cohort(a.label, a.data_dir or DATA_DIR, limit=a.limit_people, verbose=True)
-    D = None if per_setting else load_distance(a.distance)
-    if per_setting:
-        print(f"per-setting distance matrices from {a.distance}")
-    seeds = list(range(a.first_seed, a.first_seed + a.seeds))
-
-    print(f"\ncohort {len(people)} participants | label {a.label} | seeds {seeds} "
-          f"| acq {a.acq}\nsettings {a.settings} | budgets {a.budgets} | out {out}\n")
-
-    # One shard per sensor setting. Each setting is an independent experiment, so a SLURM array
-    # can own one apiece without two tasks ever writing the same file, and --resume is just
-    # "is the shard already there". The merge is a separate, cheap step.
-    for setting in a.settings:
-        spath = os.path.join(shards, f"scores_{setting}.csv")
-        if a.resume and os.path.exists(spath):
-            print(f"[{setting}] shard exists, skipping ({spath})")
-            continue
-        Ds = load_distance(os.path.join(a.distance, f"mmd_{setting}_combined.csv")) \
-            if per_setting else D
-        df, el = run_setting(people, setting, Ds, seeds, a.acq, a.max_targets, a.jobs, a.budgets)
-        if not len(df):
-            print(f"[{setting}] no eligible targets, nothing written")
-            continue
-        df["label"] = a.label
-        tmp = spath + ".tmp"                     # atomic: a killed job never leaves half a shard
-        df.to_csv(tmp, index=False)
-        os.replace(tmp, spath)
-        el.to_csv(os.path.join(shards, f"participants_{setting}.csv"), index=False)
-        pd.Series(dict(label=a.label, setting=setting, acq=",".join(a.acq),
-                       seeds=",".join(map(str, seeds)), budgets=",".join(map(str, a.budgets)),
-                       n_init=N_INIT, batch=BATCH, max_targets=a.max_targets,
-                       distance=os.path.abspath(a.distance),
-                       data_dir=os.path.abspath(a.data_dir or DATA_DIR),
-                       n_people=len(people), rows=len(df))).to_csv(
-            os.path.join(shards, f"config_{setting}.csv"), header=False)
-        print(f"[{setting}] wrote {len(df)} rows -> {spath}")
-    return merge(out)
-
-
 def merge(out):
-    """Concatenate the per-setting shards into scores_long.csv / participants.csv.
-
-    Safe to run while settings are still missing: it merges whatever is on disk and says which
-    of the seven are absent, so a partially finished array can still be inspected.
-    """
-    import glob
+    """Concatenate the per-setting shards. Safe to run with settings still missing."""
+    import glob                                                              # noqa: PLC0415
     shards = os.path.join(out, "shards")
     sfiles = sorted(glob.glob(os.path.join(shards, "scores_*.csv")))
     pfiles = sorted(glob.glob(os.path.join(shards, "participants_*.csv")))
+    qfiles = sorted(glob.glob(os.path.join(shards, "queries_*.csv")))
     if not sfiles:
         print(f"no shards under {shards}")
         return None, None
@@ -331,13 +283,81 @@ def merge(out):
     el = pd.concat([pd.read_csv(f) for f in pfiles], ignore_index=True)
     long.to_csv(os.path.join(out, "scores_long.csv"), index=False)
     el.to_csv(os.path.join(out, "participants.csv"), index=False)
+    if qfiles:
+        q = pd.concat([pd.read_csv(f) for f in qfiles], ignore_index=True)
+        q.to_csv(os.path.join(out, "queries_long.csv"), index=False)
+        print(f"  query log: {len(q)} purchases -> queries_long.csv")
     have = set(long.setting.unique())
     missing = [s for s in SETTINGS if s not in have]
-    print(f"merged {len(sfiles)} shards -> {len(long)} rows in "
-          f"{os.path.join(out, 'scores_long.csv')}")
+    print(f"merged {len(sfiles)} shards -> {len(long)} rows")
     print(f"settings present: {sorted(have, key=SETTINGS.index)}"
           + (f" | MISSING: {missing}" if missing else " | all seven"))
     return long, el
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--label", default=LABELS[0])
+    ap.add_argument("--settings", nargs="+", default=list(SETTINGS))
+    ap.add_argument("--acq", nargs="+", default=list(ACQUISITIONS))
+    ap.add_argument("--seeds", type=int, default=5)
+    ap.add_argument("--first_seed", type=int, default=0)
+    ap.add_argument("--max_targets", type=int, default=0, help="0 = every eligible target")
+    ap.add_argument("--budgets", type=int, nargs="+", default=list(BUDGETS))
+    ap.add_argument("--data_dir", default=None)
+    ap.add_argument("--limit_people", type=int, default=0)
+    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--no_shared_pool", action="store_true",
+                    help="personal arm only")
+    ap.add_argument("--no_query_log", action="store_true",
+                    help="skip queries_<Setting>.csv (who supplied each label, per round)")
+    ap.add_argument("--resume", action="store_true",
+                    help="skip a sensor setting whose shard is already on disk")
+    ap.add_argument("--merge_only", action="store_true")
+    ap.add_argument("--smoke", action="store_true",
+                    help="Acc only, 5 targets, 1 seed -- the pre-flight check")
+    a = ap.parse_args(argv)
+
+    if a.smoke:
+        a.settings, a.seeds, a.max_targets = ["Acc"], 1, 5
+        a.out = a.out or os.path.join(RESULTS, "smoke")
+
+    from .data import DATA_DIR                                               # noqa: PLC0415
+    out = a.out or os.path.join(RESULTS, a.label.split(":")[-1].lower())
+    shards = os.path.join(out, "shards")
+    os.makedirs(shards, exist_ok=True)
+    if a.merge_only:
+        return merge(out)
+
+    people = load_cohort(a.label, a.data_dir or DATA_DIR, limit=a.limit_people, verbose=True)
+    seeds = list(range(a.first_seed, a.first_seed + a.seeds))
+    print(f"\ncohort {len(people)} participants | label {a.label} | seeds {seeds} "
+          f"| acq {a.acq}\nsettings {a.settings} | budgets {a.budgets} | out {out}\n")
+
+    for setting in a.settings:
+        spath = os.path.join(shards, f"scores_{setting}.csv")
+        if a.resume and os.path.exists(spath):
+            print(f"[{setting}] shard exists, skipping")
+            continue
+        df, q, el = run_setting(people, setting, seeds, a.acq, a.max_targets, a.jobs,
+                                a.budgets, shared_pool=not a.no_shared_pool,
+                                log_queries=not a.no_query_log)
+        if not len(df):
+            print(f"[{setting}] no eligible targets, nothing written")
+            continue
+        df["label"] = a.label
+        tmp = spath + ".tmp"                  # atomic: a killed job never leaves half a shard
+        df.to_csv(tmp, index=False)
+        os.replace(tmp, spath)
+        el.to_csv(os.path.join(shards, f"participants_{setting}.csv"), index=False)
+        if len(q):
+            qp = os.path.join(shards, f"queries_{setting}.csv")
+            q.to_csv(qp + ".tmp", index=False)
+            os.replace(qp + ".tmp", qp)
+        print(f"[{setting}] wrote {len(df)} rows -> {spath}")
+    return merge(out)
 
 
 if __name__ == "__main__":

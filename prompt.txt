@@ -1,0 +1,53 @@
+Implement a new model variant in my active learning (AL) pipeline: a frozen
+fixed-effects model with a per-target deviation ("pooled-label version").
+Before writing code, read the existing AL loop and the current mixed-effects
+model (statsmodels BinomialBayesMixedGLM) and reuse their interfaces, data
+splits, strategies, seeds and metrics. Do not change existing models or results.
+
+MODEL
+Notation: participant i, observation j, target t. x_ij = fixed-effect features,
+w_ij = random-effect features, w~_ij = (1, w_ij). Use the same feature split
+as the existing mixed-effects model.
+
+Stage 1 (once per target, before the AL loop):
+- Fit BinomialBayesMixedGLM (same exog / exog_vc / ident setup as the existing
+  model) on the training data of all participants except the target.
+- Keep beta_hat = result.fe_mean and sd_hat = exp(result.vcp_mean), expanded to
+  one SD per column of w~ (intercept first). Assert shapes match.
+- These are frozen. Offset for any observation: o_ij = [1, x_ij] @ beta_hat
+  (match the existing exog column order).
+
+Stage 2 (every AL round):
+- Labeled set L_r = seed set + all queried observations so far, from any
+  participant.
+- Refit b from zero by minimizing
+    sum_{(i,j) in L} [ logaddexp(0, eta_ij) - y_ij * eta_ij ]
+      + 0.5 * sum_k (b_k / sd_hat_k)^2,   eta_ij = o_ij + w~_ij @ b
+  with scipy.optimize.minimize (BFGS, analytic gradient).
+- Predict: p = expit(o + w~ @ b). Expose predict_proba in the same form the
+  existing models use, so acquisition strategies and evaluation work unchanged.
+- Empty labeled set must return b = 0.
+
+Add a flag label_rule = "pooled" | "own":
+- "pooled": the sum runs over all of L_r (the new variant).
+- "own": the sum runs over the target's observations only (standard rule).
+Queries are still selected from the configured pool in both cases.
+
+EXPERIMENT
+Run both label rules with the same pools (personal, cohort), strategies, seeds,
+budgets and target test sets as the existing runs. Save results in the existing
+output format with new model names "frozen_fe_pooled" and "frozen_fe_own", and
+add them to the existing comparison plots/tables.
+
+TESTS (write and run them)
+1. Empty labeled set: predictions equal expit(o).
+2. Analytic gradient matches a finite-difference gradient.
+3. Very small sd_hat gives b ~ 0; very large sd_hat matches an unpenalized
+   logistic regression with offset (statsmodels GLM, offset=o).
+4. label_rule="own": adding labels from non-target participants leaves b
+   unchanged.
+5. Target's test data is never used in stage 1 or stage 2 fitting.
+
+REPORT BACK
+Files changed, test results, and any place where the existing code's
+assumptions did not match this spec. Ask before changing a data split.
