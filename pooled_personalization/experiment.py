@@ -133,7 +133,14 @@ def ask(qs, name, Z, y_full, lab, cand, take, seed, setting):
     view = np.concatenate([lab, cand])          # labelled first, then candidates
     y_view = np.full(len(view), np.nan)
     y_view[:len(lab)] = y_full[lab].astype(float)
-    local = np.arange(len(lab), len(view))      # candidate positions inside the view
+
+    # `candidates` is deliberately NOT passed. Given it as indices, skactiveml hands the
+    # strategy X[candidates] (len = cand) while some of its internal masks stay len(X) --
+    #   IndexError: boolean index did not match indexed array ... size 4010 vs 4020
+    # (4020 pool rows, 4010 after the 10 seed labels). The view already contains exactly the
+    # labelled rows plus the candidates, and NaN in y is how skactiveml marks "unlabelled", so
+    # the default -- query every unlabelled row of X -- selects the same set without the
+    # index-mapping path. Returned indices are then positions in `view`.
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if name in NEEDS_CLF:
@@ -141,11 +148,12 @@ def ask(qs, name, Z, y_full, lab, cand, take, seed, setting):
             # the imputer/scaler of make_model would be a no-op on it.
             clf = SklearnClassifier(make_model(setting, seed).named_steps["lr"],
                                     classes=[0.0, 1.0], missing_label=np.nan)
-            picked = qs.query(X=Z[view], y=y_view, clf=clf, fit_clf=True,
-                              candidates=local, batch_size=take)
+            picked = qs.query(X=Z[view], y=y_view, clf=clf, fit_clf=True, batch_size=take)
         else:
-            picked = qs.query(X=Z[view], y=y_view, candidates=local, batch_size=take)
-    return view[np.asarray(picked, int)]
+            picked = qs.query(X=Z[view], y=y_view, batch_size=take)
+    picked = np.asarray(picked, int)
+    assert picked.min() >= len(lab), "a strategy returned an already-labelled row"
+    return view[picked]
 
 
 def seed_set(pool, y, rng, n_init=N_INIT, max_tries=1000):
