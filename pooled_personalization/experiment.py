@@ -208,6 +208,12 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
     owner = gpool["owner"] if pool_mode == "global" else None
     qlog = []
 
+    # the seed set is drawn first: `base` records how many redraws it cost, and the k=0 row
+    # below is written from `base`, so the draw cannot come after it
+    rng = np.random.default_rng(derived_seed("init", setting, target, seed, pool_mode))
+    init, n_redraw = seed_set(pool, yp, rng, N_INIT)
+    lab = list(init)
+
     base = dict(setting=setting, target=target, pool=pool_mode, acquisition=acq, seed=seed,
                 budget=None, n_pool=len(pool), n_test=len(test), seed_redraws=n_redraw,
                 n_test_pos=int((yte == 1).sum()), n_test_neg=int((yte == 0).sum()))
@@ -216,9 +222,6 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
         rows.append({**base, "budget": 0, "bal_acc": CHANCE, "n_train": 0, "one_class": True,
                      "truncated": False, "self_share": np.nan, "n_from_target": 0})
 
-    rng = np.random.default_rng(derived_seed("init", setting, target, seed, pool_mode))
-    init, n_redraw = seed_set(pool, yp, rng, N_INIT)
-    lab = list(init)
     keep_log = log_queries and pool_mode == "global"
     if keep_log:                        # round 0 is the seed draw, not an acquisition decision
         for i in lab:
