@@ -1,10 +1,10 @@
-"""Turn the long score table into the reported tables: shared pool against personal pool.
+"""Turn the long score table into the reported tables: global pool against personal pool.
 
 Every comparison is paired -- same target, same sensor setting, same acquisition, same seed,
 same budget -- because the question is per participant. Averaging first and differencing second
 would hide the people for whom querying the cohort is worse than querying themselves.
 
-`gain` throughout means SHARED minus PERSONAL at the same budget. Both arms bought the same
+`gain` throughout means GLOBAL minus PERSONAL at the same budget. Both arms bought the same
 number of labels, so it is a like-for-like difference and not a head start.
 """
 import os
@@ -23,10 +23,10 @@ BASE = "personal"
 def gain_table(long):
     """One row per (setting, target, acquisition, budget): seed-mean gain and its sd."""
     a = long[long.pool == BASE].set_index(KEY)["bal_acc"].rename("acc_personal")
-    s = long[long.pool == "shared"].join(a, on=KEY)
+    s = long[long.pool == "global"].join(a, on=KEY)
     s["gain"] = s.bal_acc - s.acc_personal
     g = (s.groupby(["setting", "target", "acquisition", "budget"], dropna=False)
-          .agg(acc_shared=("bal_acc", "mean"), acc_personal=("acc_personal", "mean"),
+          .agg(acc_global=("bal_acc", "mean"), acc_personal=("acc_personal", "mean"),
                gain_mean=("gain", "mean"), gain_sd=("gain", "std"), n_seeds=("gain", "size"),
                self_share=("self_share", "mean"), n_from_target=("n_from_target", "mean"),
                n_test=("n_test", "first"), n_test_pos=("n_test_pos", "first"))
@@ -52,7 +52,7 @@ def _wilcoxon(x):
 def summary(long, gains=None):
     """Per (setting, acquisition, budget): the distribution of per-target gains.
 
-    `share_negative` is the fraction of targets the shared pool made worse; `share_real_loss`
+    `share_negative` is the fraction of targets the global pool made worse; `share_real_loss`
     the fraction whose loss exceeds their own seed sd. Those columns, not the median, are the
     answer to "does querying the cohort hurt anyone".
     """
@@ -67,7 +67,7 @@ def summary(long, gains=None):
                          share_negative=float((sub.gain_mean < 0).mean()),
                          share_real_loss=float(sub.real_loss.mean()),
                          wilcoxon_stat=st, wilcoxon_p=p,
-                         mean_acc_shared=sub.acc_shared.mean(),
+                         mean_acc_global=sub.acc_global.mean(),
                          mean_acc_personal=sub.acc_personal.mean(),
                          mean_self_share=sub.self_share.mean()))
     return pd.DataFrame(rows).sort_values(["setting", "budget", "acquisition"]
@@ -75,13 +75,13 @@ def summary(long, gains=None):
 
 
 def self_share_table(long):
-    """How often the shared arm came back to the target, per setting / acquisition / budget.
+    """How often the global arm came back to the target, per setting / acquisition / budget.
 
-    The null expectation is the target's share of the shared pool: if the acquisition were
+    The null expectation is the target's share of the global pool: if the acquisition were
     indifferent it would buy the target's rows at roughly that rate. Anything above it is the
     acquisition preferring the target's own data without being told to.
     """
-    s = long[(long.pool == "shared") & (long.budget > 0)]
+    s = long[(long.pool == "global") & (long.budget > 0)]
     if s.empty:
         return pd.DataFrame()
     return (s.groupby(["setting", "acquisition", "budget"])
@@ -92,7 +92,7 @@ def self_share_table(long):
 
 # ----------------------------------------------------------------- who supplied the labels
 def contributors(q, cumulative=True):
-    """Per (setting, target, acquisition, round): who the shared arm bought from.
+    """Per (setting, target, acquisition, round): who the global arm bought from.
 
     Counts are pooled across seeds, so a donor that only wins under one seed does not read as
     this target's supplier. `cumulative` counts every purchase up to and including the round,
@@ -144,21 +144,21 @@ def contributor_summary(tops):
 
 
 def crossover(long):
-    """Smallest budget at which the personal pool matches or beats the shared pool.
+    """Smallest budget at which the personal pool matches or beats the global pool.
 
-    "none" means the shared pool was still ahead at the largest budget tested -- within this
+    "none" means the global pool was still ahead at the largest budget tested -- within this
     experiment's range, that participant never stops benefiting from being able to query others.
     """
     m = (long.groupby(["setting", "target", "pool", "acquisition", "budget"])["bal_acc"]
              .mean().reset_index())
     piv = m.pivot_table(index=["setting", "target", "acquisition", "budget"],
                         columns="pool", values="bal_acc").reset_index()
-    if "shared" not in piv or BASE not in piv:
+    if "global" not in piv or BASE not in piv:
         return pd.DataFrame()
     rows = []
     for keys, sub in piv.groupby(["setting", "target", "acquisition"]):
         sub = sub.sort_values("budget")
-        hit = sub[(sub[BASE] >= sub["shared"]) & (sub.budget > 0)]
+        hit = sub[(sub[BASE] >= sub["global"]) & (sub.budget > 0)]
         rows.append(dict(zip(["setting", "target", "acquisition"], keys),
                          crossover_budget=int(hit.budget.iloc[0]) if len(hit) else -1,
                          crossover="none" if not len(hit) else str(int(hit.budget.iloc[0])),
@@ -189,12 +189,49 @@ def table2(long, budgets=(20, 80)):
     return t.reindex(columns=pd.MultiIndex.from_tuples(cols, names=["budget", "setting"]))
 
 
+POOLS = ("personal", "global")
+
+
+def per_pool(out, long, ceil=None):
+    """Write each model's own summary into its subfolder.
+
+    The top level keeps everything that COMPARES the two arms -- a gain, a crossover and a
+    Wilcoxon test only exist as a pair. Each subfolder gets the one-arm view: its curves
+    averaged over targets, and its own 100 %-label ceiling.
+    """
+    made = []
+    for pool in POOLS:
+        sub = long[long.pool == pool]
+        if not len(sub):
+            continue
+        d = os.path.join(out, pool)
+        os.makedirs(d, exist_ok=True)
+        curve = (sub.groupby(["setting", "acquisition", "budget"])
+                    .agg(bal_acc=("bal_acc", "mean"), sd_across_targets=("bal_acc", "std"),
+                         n_targets=("target", "nunique"), one_class=("one_class", "mean"))
+                    .reset_index())
+        curve.to_csv(os.path.join(d, "curves.csv"), index=False)
+        per_t = (sub.groupby(["setting", "target", "acquisition", "budget"])
+                    .agg(bal_acc=("bal_acc", "mean"), sd_across_seeds=("bal_acc", "std"))
+                    .reset_index())
+        per_t.to_csv(os.path.join(d, "per_target.csv"), index=False)
+        if ceil is not None and len(ceil):
+            c = ceil[ceil.pool == pool]
+            if len(c):
+                c.to_csv(os.path.join(d, "ceilings.csv"), index=False)
+        made.append(d)
+    return made
+
+
 def run(out, long=None, el=None, q=None):
     long = pd.read_csv(os.path.join(out, "scores_long.csv")) if long is None else long
     el = pd.read_csv(os.path.join(out, "participants.csv")) if el is None else el
     qpath = os.path.join(out, "queries_long.csv")
     if q is None and os.path.exists(qpath):
         q = pd.read_csv(qpath)
+    cpath = os.path.join(out, "ceilings.csv")
+    ceil = pd.read_csv(cpath) if os.path.exists(cpath) else None
+    per_pool(out, long, ceil)
     g = gain_table(long)
     s = summary(long, g)
     ss = self_share_table(long)
@@ -215,9 +252,9 @@ def run(out, long=None, el=None, q=None):
         tops.to_csv(os.path.join(out, "top_contributor.csv"), index=False)
         csum.to_csv(os.path.join(out, "contributor_summary.csv"), index=False)
     with open(os.path.join(out, "tables.txt"), "w") as f:
-        for name, t in [("TABLE 2 - mean balanced accuracy (shared vs personal pool)", t2),
-                        ("SUMMARY - shared minus personal, per target", s),
-                        ("SELF SHARE - how much of the shared budget went to the target", ss),
+        for name, t in [("TABLE 2 - mean balanced accuracy (global vs personal pool)", t2),
+                        ("SUMMARY - global minus personal, per target", s),
+                        ("SELF SHARE - how much of the global budget went to the target", ss),
                         ("WHO SUPPLIED THE LABELS - concentration per round", csum)]:
             f.write(f"\n{'=' * 100}\n{name}\n{'=' * 100}\n{t.to_string()}\n")
     return dict(gain=g, summary=s, self_share=ss, crossover=x, participants=pc, table2=t2,

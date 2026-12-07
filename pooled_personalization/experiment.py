@@ -1,15 +1,15 @@
-"""Personal pool vs shared pool: where should a fixed annotation budget be spent?
+"""Personal pool vs global pool: where should a fixed annotation budget be spent?
 
 For one sensor setting and one target participant, buy k labels and train a model, then score it
 on that target's held-out days. Two arms, differing ONLY in where the k labels may come from:
 
     personal   the query pool is the target's own rows. k labels, all theirs.
-    shared     the query pool is every usable participant's rows, the target included. k labels,
+    global     the query pool is every usable participant's rows, the target included. k labels,
                bought wherever the acquisition function wants them.
 
 Both arms spend exactly the same number of labels, so the comparison is label-for-label fair and
 the question it answers is the annotation-budget one: is a person's own data worth more per
-label than the freedom to query anyone? `self_share` records how often the shared arm came back
+label than the freedom to query anyone? `self_share` records how often the global arm came back
 to the target on its own.
 
 Every result is kept per target participant, never only averaged: an average over people is
@@ -33,13 +33,13 @@ from .model import CHANCE, fit_score, make_model
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.environ.get("PP_RESULTS_DIR") or os.path.join(HERE, "results")
 
-POOLS = ("personal", "shared")
+POOLS = ("personal", "global")
 ACQUISITIONS = ("random", "margin", "coreset")
 BUDGETS = (0, 10, 20, 40, 80, 160)
-N_INIT = 10                     # randomly chosen labels to start, counted in the budget
+N_INIT = 10                     # labels to start with, counted in the budget
 BATCH = 10
 MAX_BUDGET = max(BUDGETS)
-# The personal pool is at most ~6800 rows, so this never binds there. The shared pool is ~175k,
+# The personal pool is at most ~6800 rows, so this never binds there. The global pool is ~175k,
 # where ranking every candidate each round is the run's whole cost; subsampling candidates first
 # is the device main.py uses for `eer` (SubSamplingWrapper). The draw is seeded.
 MAX_CANDIDATES = 20000
@@ -105,11 +105,51 @@ def ask(qs, name, Z, y_al, cand, take, seed, setting):
         return np.asarray(qs.query(X=Z, y=y_al, candidates=cand, batch_size=take), int)
 
 
-# --------------------------------------------------------------------------- the shared pool
-def build_shared_pool(people, members, setting):
+def seed_set(pool, y, rng, n_init=N_INIT, max_tries=1000):
+    """The initial labelled set: 10 drawn uniformly, redrawn if they are all one class.
+
+    -> (row indices, number of redraws).
+
+    A plain uniform draw of 10 from a 15 %-positive pool is all-negative about 20 % of the time
+    (51 % for the worst participant here, 38 % on average for Loc). A single-class labelled set
+    has no model at all, so those runs score a flat 0.5 until the next batch and `margin` loses
+    its first batch to the random fallback -- depressing the k=10 point of every curve for a
+    reason that has nothing to do with the method.
+
+    Redrawing makes this the uniform distribution CONDITIONED on the event the experiment needs,
+    which is why it is preferred to constructing a seed with a guaranteed positive: conditioning
+    changes only which draws are kept, construction changes which rows can appear. The seed comes
+    out ~18.7 % positive against a 15 % pool, against ~21.6 % for the constructed version, and
+    costs 0.24 redraws on average (1.05 for the worst participant, 10 at most).
+
+    Its price is operational, not statistical: a redraw means discarding a draw an annotator was
+    already paid for.
+    """
+    n_init = min(n_init, len(pool))
+    yp = y[pool]
+    if n_init < 2 or not ((yp == 1).any() and (yp == 0).any()):
+        # a pool that holds one class cannot be conditioned -- that is not bad luck, so there is
+        # nothing to retry and the caller gets a plain draw with one_class set
+        return np.asarray(rng.choice(pool, size=n_init, replace=False)), 0
+    for t in range(max_tries):
+        pick = np.asarray(rng.choice(pool, size=n_init, replace=False))
+        if len(np.unique(y[pick])) >= 2:
+            return pick, t
+    # Safety net, not an alternative: on a pool where the event is effectively impossible this
+    # builds a mixed seed rather than returning a single-class one the caller believes was
+    # conditioned. Unreached on this cohort -- the worst participant needs 10 tries.
+    pos, neg = pool[yp == 1], pool[yp == 0]
+    take = [rng.choice(pos), rng.choice(neg)]
+    rest = np.setdiff1d(pool, np.asarray(take))
+    take += list(rng.choice(rest, size=min(n_init - 2, len(rest)), replace=False))
+    return np.asarray(take), max_tries
+
+
+# --------------------------------------------------------------------------- the global pool
+def build_global_pool(people, members, setting):
     """Every usable participant's POOL rows, stacked, for one sensor setting.
 
-    This is the shared arm's query pool: the acquisition may buy from anyone in it, the target
+    This is the global arm's query pool: the acquisition may buy from anyone in it, the target
     included, and the budget counts every purchase. No participant's test portion is ever a
     candidate -- the target's least of all.
     """
@@ -130,19 +170,19 @@ def build_shared_pool(people, members, setting):
 
 
 # --------------------------------------------------------------------------- the AL loop
-def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=BUDGETS,
+def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BUDGETS,
            log_queries=True):
     """One run: one target, one pool, one acquisition, one seed.
 
     -> (score records, query records). The second is the provenance log: one row per label
     bought, carrying WHO it came from and in which round, so "whose data did this target end up
-    paying for" is answerable afterwards. Only the shared arm is logged -- in the personal arm
+    paying for" is answerable afterwards. Only the global arm is logged -- in the personal arm
     every purchase is the target's own by construction, so logging it would quadruple the file
     to record a constant.
 
     The initial N_INIT labels are drawn from whichever pool the arm uses -- the target's own for
-    `personal`, the whole cohort for `shared`. The two arms therefore do NOT share a starting
-    model, which is deliberate: the shared arm is meant to be a genuine cold start, not a
+    `personal`, the whole cohort for `global`. The two arms therefore do NOT share a starting
+    model, which is deliberate: the global arm is meant to be a genuine cold start, not a
     personal model with extras bolted on.
     """
     p = people[target]
@@ -150,13 +190,13 @@ def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=B
     test = p.idx(setting, "test")
     Xte, yte = X[test], y[test]
 
-    if pool_mode == "shared":
-        if shared is None:
+    if pool_mode == "global":
+        if gpool is None:
             return [], []
-        Xp, yp = shared["X"], shared["y"]
-        Z = shared["Z"]
+        Xp, yp = gpool["X"], gpool["y"]
+        Z = gpool["Z"]
         pool = np.arange(len(yp))
-        is_self = shared["owner"] == target
+        is_self = gpool["owner"] == target
     else:
         Xp, yp = X, y
         pool = p.idx(setting, "pool")
@@ -165,11 +205,11 @@ def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=B
     if len(pool) == 0:
         return [], []
     n_cap = min(MAX_BUDGET, len(pool))
-    owner = shared["owner"] if pool_mode == "shared" else None
+    owner = gpool["owner"] if pool_mode == "global" else None
     qlog = []
 
     base = dict(setting=setting, target=target, pool=pool_mode, acquisition=acq, seed=seed,
-                budget=None, n_pool=len(pool), n_test=len(test),
+                budget=None, n_pool=len(pool), n_test=len(test), seed_redraws=n_redraw,
                 n_test_pos=int((yte == 1).sum()), n_test_neg=int((yte == 0).sum()))
     rows = []
     if 0 in budgets:            # no labels at all: no model, so chance by the protocol's rule
@@ -177,8 +217,9 @@ def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=B
                      "truncated": False, "self_share": np.nan, "n_from_target": 0})
 
     rng = np.random.default_rng(derived_seed("init", setting, target, seed, pool_mode))
-    lab = list(rng.choice(pool, size=min(N_INIT, len(pool)), replace=False))
-    keep_log = log_queries and pool_mode == "shared"
+    init, n_redraw = seed_set(pool, yp, rng, N_INIT)
+    lab = list(init)
+    keep_log = log_queries and pool_mode == "global"
     if keep_log:                        # round 0 is the seed draw, not an acquisition decision
         for i in lab:
             qlog.append(dict(setting=setting, target=target, acquisition=acq, seed=seed,
@@ -193,6 +234,7 @@ def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=B
         if k in budgets:
             n_self = int(is_self[np.asarray(lab, int)].sum())
             rows.append({**base, "budget": k, "bal_acc": acc, "n_train": k, "one_class": one,
+                         "n_train_pos": int((yp[np.asarray(lab, int)] == 1).sum()),
                          "truncated": k > len(pool),
                          "self_share": n_self / k if k else np.nan, "n_from_target": n_self})
         if k >= n_cap:
@@ -226,16 +268,49 @@ def run_al(people, target, setting, acq, seed, pool_mode, shared=None, budgets=B
     return rows, qlog
 
 
-def run_target(people, target, setting, seeds, acqs, shared=None, budgets=BUDGETS,
+def ceilings(people, targets, setting, gpool=None):
+    """The 100 %-label reference for each arm: fit on the WHOLE pool, score the target's test.
+
+    This is the dashed line the repo's per-person grids carry (`personal_full`) -- the score the
+    budget is chasing. There is one per pool, and they answer different questions:
+
+      personal   everything the target themselves could ever label. The personal ceiling.
+      global     every pool row in the cohort. What unlimited access to everyone would buy.
+
+    It is a ceiling only in the sense of "no label budget", not "best possible model": more
+    training rows can hurt when they come from people unlike the target, and whether the global
+    ceiling sits above or below the personal one is itself a result.
+    """
+    rows = []
+    for t in targets:
+        p = people[t]
+        X, y = p.feats[setting], p.y
+        test = p.idx(setting, "test")
+        if len(test) == 0:
+            continue
+        Xte, yte = X[test], y[test]
+        own = p.idx(setting, "pool")
+        if len(own):
+            acc, _, one = fit_score(setting, X[own], y[own], Xte, yte, 0)
+            rows.append(dict(setting=setting, target=t, pool="personal", bal_acc=acc,
+                             n_train=len(own), one_class=one))
+        if gpool is not None:
+            acc, _, one = fit_score(setting, gpool["X"], gpool["y"], Xte, yte, 0)
+            rows.append(dict(setting=setting, target=t, pool="global", bal_acc=acc,
+                             n_train=len(gpool["y"]), one_class=one))
+    return pd.DataFrame(rows)
+
+
+def run_target(people, target, setting, seeds, acqs, gpool=None, budgets=BUDGETS,
                log_queries=True):
     """Both pools x every acquisition x every seed, for one target. -> (scores, queries)."""
     out, qs = [], []
     for pool_mode in POOLS:
-        if pool_mode == "shared" and shared is None:
+        if pool_mode == "global" and gpool is None:
             continue
         for seed in seeds:
             for acq in acqs:
-                r, q = run_al(people, target, setting, acq, seed, pool_mode, shared, budgets,
+                r, q = run_al(people, target, setting, acq, seed, pool_mode, gpool, budgets,
                               log_queries)
                 out.extend(r)
                 qs.extend(q)
@@ -243,29 +318,30 @@ def run_target(people, target, setting, seeds, acqs, shared=None, budgets=BUDGET
 
 
 def run_setting(people, setting, seeds, acqs, max_targets=0, n_jobs=1, budgets=BUDGETS,
-                verbose=True, shared_pool=True, log_queries=True):
-    """-> (long dataframe, query log, eligibility table) for one sensor setting."""
+                verbose=True, global_pool=True, log_queries=True):
+    """-> (scores, query log, ceilings, eligibility table) for one sensor setting."""
     targets, sources, el = targets_and_sources(people, setting)
     if max_targets:
         targets = targets[:max_targets]
     if verbose:
         print(f"[{setting}] {len(targets)} eligible targets, {len(sources)} usable sources")
     if not targets:
-        return pd.DataFrame(), pd.DataFrame(), el
-    shared = build_shared_pool(people, sources, setting) if shared_pool else None
-    if verbose and shared is not None:
-        print(f"  [{setting}] shared query pool: {len(shared['y'])} rows from "
-              f"{len(set(shared['owner']))} participants")
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), el
+    gpool = build_global_pool(people, sources, setting) if global_pool else None
+    if verbose and gpool is not None:
+        print(f"  [{setting}] global query pool: {len(gpool['y'])} rows from "
+              f"{len(set(gpool['owner']))} participants")
     t0 = time.time()
     chunks = Parallel(n_jobs=n_jobs, prefer="processes" if n_jobs != 1 else "threads")(
-        delayed(run_target)(people, t, setting, seeds, acqs, shared, budgets, log_queries)
+        delayed(run_target)(people, t, setting, seeds, acqs, gpool, budgets, log_queries)
         for t in targets)
     rows = [r for c, _ in chunks for r in c]
     qs = [q for _, c in chunks for q in c]
+    cl = ceilings(people, targets, setting, gpool)
     if verbose:
-        print(f"[{setting}] {len(rows)} score rows, {len(qs)} queries logged "
+        print(f"[{setting}] {len(rows)} score rows, {len(qs)} queries, {len(cl)} ceilings "
               f"in {time.time() - t0:.1f}s")
-    return pd.DataFrame(rows), pd.DataFrame(qs), el
+    return pd.DataFrame(rows), pd.DataFrame(qs), cl, el
 
 
 # --------------------------------------------------------------------------- CLI
@@ -276,6 +352,7 @@ def merge(out):
     sfiles = sorted(glob.glob(os.path.join(shards, "scores_*.csv")))
     pfiles = sorted(glob.glob(os.path.join(shards, "participants_*.csv")))
     qfiles = sorted(glob.glob(os.path.join(shards, "queries_*.csv")))
+    cfiles = sorted(glob.glob(os.path.join(shards, "ceilings_*.csv")))
     if not sfiles:
         print(f"no shards under {shards}")
         return None, None
@@ -283,10 +360,36 @@ def merge(out):
     el = pd.concat([pd.read_csv(f) for f in pfiles], ignore_index=True)
     long.to_csv(os.path.join(out, "scores_long.csv"), index=False)
     el.to_csv(os.path.join(out, "participants.csv"), index=False)
+    # One subfolder per model. The top level keeps the COMBINED table and everything that
+    # compares the two arms; each subfolder is self-contained for reading one model alone.
+    for pool in POOLS:
+        sub = long[long.pool == pool]
+        if not len(sub):
+            continue
+        d = os.path.join(out, pool)
+        os.makedirs(d, exist_ok=True)
+        sub.to_csv(os.path.join(d, "scores_long.csv"), index=False)
+        print(f"  {pool}/: {len(sub)} rows")
     if qfiles:
         q = pd.concat([pd.read_csv(f) for f in qfiles], ignore_index=True)
         q.to_csv(os.path.join(out, "queries_long.csv"), index=False)
+        gd = os.path.join(out, "global")      # only the global arm buys from anyone
+        os.makedirs(gd, exist_ok=True)
+        q.to_csv(os.path.join(gd, "queries_long.csv"), index=False)
         print(f"  query log: {len(q)} purchases -> queries_long.csv")
+    if cfiles:
+        c = pd.concat([pd.read_csv(f) for f in cfiles], ignore_index=True)
+        c.to_csv(os.path.join(out, "ceilings.csv"), index=False)
+        for pool in POOLS:
+            sub = c[c.pool == pool]
+            if len(sub):
+                d = os.path.join(out, pool)
+                os.makedirs(d, exist_ok=True)
+                sub.to_csv(os.path.join(d, "ceilings.csv"), index=False)
+        miss = [(st, pl) for st in sorted(c.setting.unique()) for pl in POOLS
+                if not len(c[(c.setting == st) & (c.pool == pl)])]
+        print(f"  ceilings: {len(c)} rows -> ceilings.csv"
+              + (f"  MISSING for {miss}" if miss else "  (both models, every setting)"))
     have = set(long.setting.unique())
     missing = [s for s in SETTINGS if s not in have]
     print(f"merged {len(sfiles)} shards -> {len(long)} rows")
@@ -309,7 +412,7 @@ def main(argv=None):
     ap.add_argument("--limit_people", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=1)
     ap.add_argument("--out", default=None)
-    ap.add_argument("--no_shared_pool", action="store_true",
+    ap.add_argument("--no_global_pool", action="store_true",
                     help="personal arm only")
     ap.add_argument("--no_query_log", action="store_true",
                     help="skip queries_<Setting>.csv (who supplied each label, per round)")
@@ -341,9 +444,10 @@ def main(argv=None):
         if a.resume and os.path.exists(spath):
             print(f"[{setting}] shard exists, skipping")
             continue
-        df, q, el = run_setting(people, setting, seeds, a.acq, a.max_targets, a.jobs,
-                                a.budgets, shared_pool=not a.no_shared_pool,
-                                log_queries=not a.no_query_log)
+        df, q, cl, el = run_setting(people, setting, seeds, a.acq, a.max_targets, a.jobs,
+                                    a.budgets, global_pool=not a.no_global_pool,
+                                    log_queries=not a.no_query_log,
+                                    )
         if not len(df):
             print(f"[{setting}] no eligible targets, nothing written")
             continue
@@ -356,6 +460,10 @@ def main(argv=None):
             qp = os.path.join(shards, f"queries_{setting}.csv")
             q.to_csv(qp + ".tmp", index=False)
             os.replace(qp + ".tmp", qp)
+        if len(cl):
+            cp = os.path.join(shards, f"ceilings_{setting}.csv")
+            cl.to_csv(cp + ".tmp", index=False)
+            os.replace(cp + ".tmp", cp)
         print(f"[{setting}] wrote {len(df)} rows -> {spath}")
     return merge(out)
 
