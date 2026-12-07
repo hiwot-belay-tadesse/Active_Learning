@@ -255,12 +255,15 @@ dry_personal:
 # sensor setting, then an afterok finalize), so these targets only pass settings through -- every
 # variable it reads is an env var, which is why they are exported rather than passed as flags.
 PP_SETTINGS ?= Acc Gyro WAcc Loc Aud PS EF
+# the six target labels: workplace, home, meeting, sleeping, lying down, computer work
+PP_LABELS   ?= label:LOC_main_workplace label:LOC_home label:IN_A_MEETING label:SLEEPING label:LYING_DOWN label:COMPUTER_WORK
 PP_SEEDS    ?= 20
 PP_CPUS     ?= 8
 PP_TIME     ?= 1-00:00
 PP_MEM      ?= 32000
 PP_ACQ      ?= random margin coreset typiclust probcover eer
-PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" SEEDS=$(PP_SEEDS) \
+PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" LABELS="$(PP_LABELS)" \
+	           SEEDS=$(PP_SEEDS) \
 	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM)
 
 submit_pooled:

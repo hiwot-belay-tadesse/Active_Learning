@@ -32,7 +32,13 @@ set -euo pipefail
 
 # ------------------------------------------------------------------ the experiment
 SETTINGS=${SETTINGS:-"Acc Gyro WAcc Loc Aud PS EF"}
-LABEL=${LABEL:-label:COMPUTER_WORK}
+# One or more target labels. With several, the array indexes (LABEL x SETTING) pairs and each
+# label gets its own results/<label>/ tree. Screen first -- most of ExtraSensory's 51 labels have
+# too few eligible targets to be worth a task:
+#     python -m pooled_personalization.screen_labels
+#     LABELS="$(python -m pooled_personalization.screen_labels --min_targets 15 | tail -1)" \
+#       ./cluster/submit_pooled_personalization.sh
+LABELS=${LABELS:-${LABEL:-label:LOC_main_workplace label:LOC_home label:IN_A_MEETING label:SLEEPING label:LYING_DOWN label:COMPUTER_WORK}}
 # main.py's pool strategies, minus the laplace* arms (they need the mixed-effects
 # Laplace posterior, which this protocol's plain LogisticRegression does not have)
 ACQ=${ACQ:-"random margin coreset typiclust probcover eer"}
@@ -60,18 +66,23 @@ MEM=${MEM:-32000}
     echo "run this from the repo root (no pooled_personalization/ here)" >&2; exit 1; }
 : "${AL_PYTHON:?set it to your python, e.g. export AL_PYTHON=\$HOME/.conda/envs/AL2/bin/python}"
 
-OUT=${OUT:-pooled_personalization/results/$(echo "${LABEL#label:}" | tr '[:upper:]' '[:lower:]')${TAG:+_$TAG}}
+out_for() {   # label -> results folder, one tree per label
+    echo "pooled_personalization/results/$(echo "${1#label:}" \
+          | tr '[:upper:]' '[:lower:]')${TAG:+_$TAG}"
+}
 
 # ------------------------------------------------------------------ submit, or run as the job
 # Nothing on the command line: this is the login-node pass, so chain the three stages.
 if [ $# -eq 0 ]; then
     mkdir -p cluster/logs/pooled_personalization
     read -r -a S <<< "$SETTINGS"
-    N=${#S[@]}
+    read -r -a L <<< "$LABELS"
+    N=$(( ${#S[@]} * ${#L[@]} ))
 
-    echo "settings : ${S[*]}  (${N} array tasks)"
-    echo "label    : $LABEL"
-    echo "out      : $OUT"
+    echo "settings : ${S[*]}"
+    echo "labels   : ${#L[@]} -> ${L[*]}"
+    echo "tasks    : ${#L[@]} labels x ${#S[@]} settings = $N"
+    echo "out      : $(out_for "${L[0]}")$([ ${#L[@]} -gt 1 ] && echo " ... (one tree per label)")"
     echo
 
     DEP=""
@@ -91,8 +102,8 @@ if [ $# -eq 0 ]; then
 
     echo
     echo "watch:    squeue -u \$USER"
-    echo "results:  $OUT/scores_long.csv, $OUT/figures/"
-    echo "partial:  \$AL_PYTHON -m pooled_personalization.experiment --merge_only --out $OUT"
+    echo "results:  <out>/scores_long.csv, <out>/{personal,global}/figures/"
+    echo "partial:  \$AL_PYTHON -m pooled_personalization.experiment --merge_only --out <out>"
     exit 0
 fi
 
@@ -110,9 +121,14 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 case "$STAGE" in
   --run)
       read -r -a S <<< "$SETTINGS"
+      read -r -a L <<< "$LABELS"
       i="${SLURM_ARRAY_TASK_ID:-0}"
-      SETTING="${S[$i]}"
-      echo "task $i: setting=$SETTING  cpus=${SLURM_CPUS_PER_TASK:-$CPUS}  out=$OUT"
+      # row-major over (label, setting): consecutive tasks share a label, so the cohort cache
+      # for that label is written once and reused by its other settings
+      LABEL="${L[$(( i / ${#S[@]} ))]}"
+      SETTING="${S[$(( i % ${#S[@]} ))]}"
+      OUT="$(out_for "$LABEL")"
+      echo "task $i: label=$LABEL setting=$SETTING cpus=${SLURM_CPUS_PER_TASK:-$CPUS} out=$OUT"
       # --resume makes a requeued or resubmitted task a no-op once its shard exists, so the
       # whole array can be resubmitted after a partial failure without redoing finished work.
       exec "$AL_PYTHON" -u -m pooled_personalization.experiment \
@@ -128,10 +144,17 @@ case "$STAGE" in
       ;;
 
   --finalize)
-      echo "merging shards and writing tables + figures"
-      "$AL_PYTHON" -u -m pooled_personalization.experiment --merge_only --out "$OUT"
-      "$AL_PYTHON" -u -m pooled_personalization.analyze "$OUT"
-      exec "$AL_PYTHON" -u -m pooled_personalization.plots "$OUT"
+      read -r -a L <<< "$LABELS"
+      for lab in "${L[@]}"; do
+          OUT="$(out_for "$lab")"
+          [ -d "$OUT/shards" ] || { echo "no shards for $lab, skipping"; continue; }
+          echo "=== $lab -> $OUT ==="
+          # a label whose settings all came back empty has nothing to merge; keep going rather
+          # than fail the whole finalize for one unusable label
+          "$AL_PYTHON" -u -m pooled_personalization.experiment --merge_only --out "$OUT" || continue
+          "$AL_PYTHON" -u -m pooled_personalization.analyze "$OUT" || continue
+          "$AL_PYTHON" -u -m pooled_personalization.plots "$OUT" || true
+      done
       ;;
 
   *)
