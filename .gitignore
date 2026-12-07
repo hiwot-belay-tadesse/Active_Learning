@@ -10,6 +10,10 @@ __pycache__/
 # whole tree stays out of git -- including results/index.csv, which is rebuilt on each run.
 results/
 
+# Parsed-cohort cache: joblib pickles of the ExtraSensory CSVs, ~180 MB each and rebuilt in
+# seconds from the data. Over GitHub's 100 MB per-file limit, so it would break the push.
+pooled_personalization/cache/
+
 # Data is never copied into the repo. The 61 ExtraSensory *.features_labels.csv files
 # (748 MB) are referenced in place through ES_DATA_DIR; see README.
 *.features_labels.csv
