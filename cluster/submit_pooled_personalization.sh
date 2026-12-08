@@ -52,6 +52,9 @@ MAX_TARGETS=${MAX_TARGETS:-0}
 # which starts from one positive and one negative and buys a single label per round. TAG is what
 # keeps it in its own results/<label>_<tag>/ tree -- without it the shards would overwrite the
 # existing run, which has the same filenames.
+# NO_CLOCK=1 drops discrete:time_of_day from PS and EF. Always pair it with its own TAG --
+# the feature set differs, so the shards are not interchangeable with a full-feature run.
+NO_CLOCK=${NO_CLOCK:-}
 N_INIT=${N_INIT:-}
 BATCH=${BATCH:-}
 MAX_BUDGET=${MAX_BUDGET:-}
@@ -92,7 +95,7 @@ if [ $# -eq 0 ]; then
     echo "settings : ${S[*]}"
     echo "labels   : ${#L[@]} -> ${L[*]}"
     echo "tasks    : ${#L[@]} labels x ${#S[@]} settings = $N"
-    echo "protocol : seed ${N_INIT:-10} + ${BATCH:-10}/round, to ${MAX_BUDGET:-160}${TAG:+   tag=$TAG}"
+    echo "protocol : seed ${N_INIT:-10} + ${BATCH:-10}/round, to ${MAX_BUDGET:-160}${NO_CLOCK:+   NO CLOCK}${TAG:+   tag=$TAG}"
     echo "out      : $(out_for "${L[0]}")$([ ${#L[@]} -gt 1 ] && echo " ... (one tree per label)")"
     echo
 
@@ -153,6 +156,7 @@ case "$STAGE" in
           ${BATCH:+--batch "$BATCH"} \
           ${MAX_BUDGET:+--max_budget "$MAX_BUDGET"} \
           ${BUDGET_EVERY:+--budget_every "$BUDGET_EVERY"} \
+          ${NO_CLOCK:+--no_clock} \
           ${TAG:+--tag "$TAG"} \
           --jobs "${SLURM_CPUS_PER_TASK:-$CPUS}" \
           --out "$OUT" \

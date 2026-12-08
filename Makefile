@@ -12,6 +12,7 @@
 #   make submit_pooled                    personal pool vs shared pool, one task per sensor
 #   make dry_pooled                       print those sbatch lines, submit nothing
 #   make smoke_pooled                     the same, 1 seed x 5 targets x Acc -- a cheap check
+#   make submit_noclock                   same, minus discrete:time_of_day, TAG=noclock
 #   make submit_incremental               1 pos + 1 neg seed, +1 label/round to 150, TAG=incr
 #   make dry_incremental                  print those sbatch lines, submit nothing
 #   make local                            the whole QUEUE in this shell (DRYRUN path)
@@ -269,11 +270,15 @@ PP_ACQ      ?= random margin coreset typiclust probcover eer
 PP_NINIT    ?=
 PP_BATCH    ?=
 PP_MAXB     ?=
-PP_TAG      ?=
+# Every run is tagged, so no tree is ambiguous about which protocol produced it. batch10 = the
+# original (seed 10, batches of 10, to 160); submit_incremental overrides it with incr.
+PP_TAG      ?= batch10
+PP_NOCLOCK  ?=
 PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" LABELS="$(PP_LABELS)" \
 	           SEEDS=$(PP_SEEDS) \
 	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM) \
-	           N_INIT=$(PP_NINIT) BATCH=$(PP_BATCH) MAX_BUDGET=$(PP_MAXB) TAG=$(PP_TAG)
+	           N_INIT=$(PP_NINIT) BATCH=$(PP_BATCH) MAX_BUDGET=$(PP_MAXB) TAG=$(PP_TAG) \
+	           NO_CLOCK=$(PP_NOCLOCK)
 
 submit_pooled:
 	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
@@ -281,6 +286,16 @@ submit_pooled:
 
 dry_pooled:
 	@$(PP_ENV) DRY=1 bash cluster/submit_pooled_personalization.sh
+
+# Same protocol as submit_pooled, minus discrete:time_of_day in PS and EF. Only those two
+# settings change (167 cols instead of 175, 26 instead of 34); the other five are identical, so
+# they act as a built-in control for the comparison.
+submit_noclock:
+	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
+	$(MAKE) submit_pooled PP_NOCLOCK=1 PP_TAG=noclock
+
+dry_noclock:
+	@$(MAKE) dry_pooled PP_NOCLOCK=1 PP_TAG=noclock
 
 # The incremental protocol: 1 positive + 1 negative to start, one label per round, to 150.
 # TAG=incr puts it in results/<label>_incr/ so it cannot collide with the batch-10 runs.
