@@ -27,7 +27,8 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
-from .data import LABELS, SETTINGS, derived_seed, load_cohort, targets_and_sources
+from .data import (LABELS, PS_CONTEXT_PREFIXES, SETTINGS, derived_seed, load_cohort,
+                   targets_and_sources)
 from .model import CHANCE, fit_score, make_model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -484,6 +485,14 @@ def main(argv=None):
                     help="score every N labels (the loop still steps --batch at a time); "
                          "scoring every single round makes the table ~25x larger for no "
                          "visible gain in the curve")
+    ap.add_argument("--no_clock", action="store_true",
+                    help="drop discrete:time_of_day (8 columns) from PS and EF. It alone scores "
+                         "0.795 on lying_down -- nearly the full 175-column result -- so the "
+                         "fitter leans on it, and it inverts for participants whose schedule "
+                         "shifts between the two halves. Removing it costs ~0.001 mean and "
+                         "takes sub-chance participants from 4 to 1.")
+    ap.add_argument("--drop_prefix", nargs="+", default=None,
+                    help="drop feature columns with these prefixes (--no_clock is a shorthand)")
     ap.add_argument("--tag", default=None,
                     help="suffix the results folder, so a protocol variant cannot overwrite "
                          "an existing run")
@@ -522,7 +531,12 @@ def main(argv=None):
     if a.merge_only:
         return merge(out)
 
-    people = load_cohort(a.label, a.data_dir or DATA_DIR, limit=a.limit_people, verbose=True)
+    drop = tuple(a.drop_prefix or ()) + (PS_CONTEXT_PREFIXES if a.no_clock else ())
+    people = load_cohort(a.label, a.data_dir or DATA_DIR, limit=a.limit_people, verbose=True,
+                         drop=drop)
+    if drop:
+        w = {s: people[next(iter(people))].feats[s].shape[1] for s in a.settings}
+        print(f"dropped {drop} -> feature widths {w}")
     seeds = list(range(a.first_seed, a.first_seed + a.seeds))
     print(f"\ncohort {len(people)} participants | label {a.label} | seeds {seeds} "
           f"| acq {a.acq}\nsettings {a.settings} | seed {a.n_init} + {a.batch}/round "

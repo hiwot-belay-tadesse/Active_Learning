@@ -86,20 +86,25 @@ def uuid_of(path):
     return os.path.basename(path).split(".")[0]
 
 
-def sensor_columns(columns, setting):
+def sensor_columns(columns, setting, drop=()):
     """Feature column names for one setting, in file order.
 
     EF is the six single-sensor sets concatenated in the fixed SINGLE order, so the EF column
     block is reproducible and its slices line up with the single-sensor settings.
+
+    `drop` removes any column starting with one of those prefixes. It is how the no-clock
+    variant is built: `drop=PS_CONTEXT_PREFIXES` strips discrete:time_of_day from PS and from
+    EF, leaving every other setting untouched (no other setting contains it).
     """
     if setting == EF:
         out = []
         for s in SINGLE:
-            out.extend(sensor_columns(columns, s))
+            out.extend(sensor_columns(columns, s, drop))
         return out
     groups = set(SENSORS[setting])
     return [c for c in columns
-            if ":" in c and c.split(":")[0] in groups and not c.startswith("label")]
+            if ":" in c and c.split(":")[0] in groups and not c.startswith("label")
+            and not any(c.startswith(d) for d in drop)]
 
 
 # --------------------------------------------------------------------------- the split
@@ -154,7 +159,7 @@ class Person:
         return int((y == 1).sum()), int((y == 0).sum())
 
 
-def load_person(path, label, columns=None):
+def load_person(path, label, columns=None, drop=()):
     """Read one file -> Person, or None if it does not carry `label` at all."""
     df = pd.read_csv(path)
     if label not in df.columns:
@@ -172,19 +177,23 @@ def load_person(path, label, columns=None):
                y=s.to_numpy()[keep].astype(int),
                n_unlabeled=n_unlab, n_rows_file=n_file)
     for setting in SETTINGS:
-        p.feats[setting] = df.loc[keep, sensor_columns(cols, setting)].to_numpy(np.float32)
+        p.feats[setting] = df.loc[keep, sensor_columns(cols, setting, drop)].to_numpy(np.float32)
     p.pool, p.gap, p.test = split_by_time(p.ts)
     return p
 
 
-def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose=True):
+def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose=True,
+                drop=()):
     """{uuid: Person} for every participant carrying `label`, memoised to disk.
 
     Parsing 60 CSVs costs far more than the model fits do, so the parsed cohort is cached; the
     cache key includes the label and the directory but not `limit` (a limited load is always
     a prefix of the full one, so it is never written).
     """
-    tag = f"{label.replace(':', '_')}__{zlib.crc32(os.path.abspath(data_dir).encode()):08x}"
+    # the drop list is part of the cache key: a no-clock cohort has narrower matrices than a
+    # full one, so reusing one for the other would silently change the feature count
+    key = os.path.abspath(data_dir) + "|" + "|".join(sorted(drop))
+    tag = f"{label.replace(':', '_')}__{zlib.crc32(key.encode()):08x}"
     cpath = os.path.join(CACHE_DIR, f"cohort_{tag}.joblib")
     if cache and not limit and os.path.exists(cpath):
         if verbose:
@@ -196,7 +205,7 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
     cols = list(pd.read_csv(files[0], nrows=0).columns)
     people = {}
     for i, f in enumerate(files, 1):
-        p = load_person(f, label, cols)
+        p = load_person(f, label, cols, drop)
         if p is not None:
             people[p.uuid] = p
         if verbose:

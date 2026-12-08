@@ -197,11 +197,19 @@ def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id",
         min_budget=None):
     """One grid per (sensor setting, pool) present in the results."""
     long = pd.read_csv(os.path.join(out, "scores_long.csv"))
-    # the map covers every participant that carries the label, not just this run's targets, so
-    # the numbering survives adding EF or a setting with fewer eligible targets
-    el_path = os.path.join(out, "participants.csv")
-    pool_ids = (pd.read_csv(el_path).uuid.unique() if os.path.exists(el_path)
-                else long.target.unique())
+    # Numbered from the WHOLE DATASET, not from this label's cohort. Numbering per label made
+    # P36 a different person in lying_down (58 participants), computer_work (45) and sleeping
+    # (53) -- consistent inside one figure, but silently wrong for any cross-label statement.
+    # Falls back to the label's own uuids only if the raw files are unreachable, and says so.
+    try:
+        from .data import participant_files, uuid_of                     # noqa: PLC0415
+        pool_ids = [uuid_of(f) for f in participant_files()]
+    except Exception as exc:                                  # noqa: BLE001
+        el_path = os.path.join(out, "participants.csv")
+        pool_ids = (pd.read_csv(el_path).uuid.unique() if os.path.exists(el_path)
+                    else long.target.unique())
+        print(f"  WARNING: numbering from this label's cohort only ({exc}); "
+              f"P-numbers will not match other labels")
     ids = canonical_ids(pool_ids)
     pd.DataFrame({"participant": list(ids.values()), "uuid": list(ids)}).to_csv(
         os.path.join(out, "participant_ids.csv"), index=False)
