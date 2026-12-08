@@ -43,7 +43,12 @@ LABELS=${LABELS:-${LABEL:-label:LOC_main_workplace label:LOC_home label:IN_A_MEE
 # Laplace posterior, which this protocol's plain LogisticRegression does not have)
 ACQ=${ACQ:-"random margin coreset typiclust probcover eer"}
 SEEDS=${SEEDS:-20}
-BUDGETS=${BUDGETS:-"0 10 20 40 80 160"}
+# Scored budgets. The default ladder belongs to the DEFAULT protocol (seed 10, +10/round, to
+# 160). When any protocol flag is set -- N_INIT / BATCH / MAX_BUDGET / BUDGET_EVERY -- leave this
+# empty so experiment.py derives a ladder that matches: passing an explicit --budgets makes it
+# skip that derivation, which silently ignored MAX_BUDGET and scored the fine-grained
+# incremental run at the same six coarse points as the batch-10 one.
+BUDGETS=${BUDGETS:-}
 # 0 = every eligible target. Set it small (with TAG) to smoke-test a submission in minutes.
 MAX_TARGETS=${MAX_TARGETS:-0}
 # The protocol knobs. Defaults reproduce the runs already on disk: 10 seed labels, batches of
@@ -60,6 +65,10 @@ BATCH=${BATCH:-}
 MAX_BUDGET=${MAX_BUDGET:-}
 BUDGET_EVERY=${BUDGET_EVERY:-}
 TAG=${TAG:-}
+
+if [ -z "$BUDGETS" ] && [ -z "${N_INIT}${BATCH}${MAX_BUDGET}${BUDGET_EVERY}" ]; then
+    BUDGETS="0 10 20 40 80 160"
+fi
 
 # ------------------------------------------------------------------ resources
 # joblib fans out over targets inside the task, so the task needs real cores. BLAS stays at one
@@ -150,7 +159,7 @@ case "$STAGE" in
           --settings "$SETTING" \
           --acq $ACQ \
           --seeds "$SEEDS" \
-          --budgets $BUDGETS \
+          ${BUDGETS:+--budgets $BUDGETS} \
           --max_targets "$MAX_TARGETS" \
           ${N_INIT:+--n_init "$N_INIT"} \
           ${BATCH:+--batch "$BATCH"} \
