@@ -12,6 +12,8 @@
 #   make submit_pooled                    personal pool vs shared pool, one task per sensor
 #   make dry_pooled                       print those sbatch lines, submit nothing
 #   make smoke_pooled                     the same, 1 seed x 5 targets x Acc -- a cheap check
+#   make submit_incremental               1 pos + 1 neg seed, +1 label/round to 150, TAG=incr
+#   make dry_incremental                  print those sbatch lines, submit nothing
 #   make local                            the whole QUEUE in this shell (DRYRUN path)
 #   make dry                              print what would be submitted, submit nothing
 #   make refs RUN=<folder>                100%-label reference models for a finished run
@@ -262,9 +264,16 @@ PP_CPUS     ?= 8
 PP_TIME     ?= 1-00:00
 PP_MEM      ?= 32000
 PP_ACQ      ?= random margin coreset typiclust probcover eer
+# Protocol knobs: empty = the defaults already on disk (seed 10, batch 10, to 160).
+# `make submit_incremental` sets them to the one-at-a-time variant.
+PP_NINIT    ?=
+PP_BATCH    ?=
+PP_MAXB     ?=
+PP_TAG      ?=
 PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" LABELS="$(PP_LABELS)" \
 	           SEEDS=$(PP_SEEDS) \
-	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM)
+	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM) \
+	           N_INIT=$(PP_NINIT) BATCH=$(PP_BATCH) MAX_BUDGET=$(PP_MAXB) TAG=$(PP_TAG)
 
 submit_pooled:
 	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
@@ -272,6 +281,15 @@ submit_pooled:
 
 dry_pooled:
 	@$(PP_ENV) DRY=1 bash cluster/submit_pooled_personalization.sh
+
+# The incremental protocol: 1 positive + 1 negative to start, one label per round, to 150.
+# TAG=incr puts it in results/<label>_incr/ so it cannot collide with the batch-10 runs.
+submit_incremental:
+	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
+	$(MAKE) submit_pooled PP_NINIT=2 PP_BATCH=1 PP_MAXB=150 PP_TAG=incr
+
+dry_incremental:
+	@$(MAKE) dry_pooled PP_NINIT=2 PP_BATCH=1 PP_MAXB=150 PP_TAG=incr
 
 # One sensor, one seed, five targets: confirms ES_DATA_DIR, the env and the two arms in minutes
 # rather than finding out eight hours into the queue. Writes to a _smoke folder of its own, so

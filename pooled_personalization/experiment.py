@@ -49,7 +49,12 @@ EER_CANDIDATES = 50
 TYPICLUST_K = 20                # main.py's value; skactiveml's own default is 5
 BUDGETS = (0, 10, 20, 40, 80, 160)
 N_INIT = 10                     # labels to start with, counted in the budget
-BATCH = 10
+BATCH = 10                      # labels bought per round
+# Both are overridable (--n_init / --batch). The "incremental" protocol is --n_init 2 --batch 1
+# --max_budget 150: start from one positive and one negative, add a single label per round.
+# Note the seed rule needs no change for it -- drawing 2 and redrawing until both classes are
+# present IS exactly "1 positive and 1 negative", so conditioning gives the requested seed
+# rather than having to construct it.
 MAX_BUDGET = max(BUDGETS)
 
 
@@ -166,7 +171,7 @@ def ask(name, Z, y_full, lab, cand, take, seed, setting):
     return view[picked]
 
 
-def seed_set(pool, y, rng, n_init=N_INIT, max_tries=1000):
+def seed_set(pool, y, rng, n_init=N_INIT, max_tries=10000):
     """The initial labelled set: 10 drawn uniformly, redrawn if they are all one class.
 
     -> (row indices, number of redraws).
@@ -232,7 +237,7 @@ def build_global_pool(people, members, setting):
 
 # --------------------------------------------------------------------------- the AL loop
 def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BUDGETS,
-           log_queries=True):
+           log_queries=True, n_init=N_INIT, batch=BATCH):
     """One run: one target, one pool, one acquisition, one seed.
 
     -> (score records, query records). The second is the provenance log: one row per label
@@ -265,18 +270,19 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
         is_self = np.ones(len(yp), bool)
     if len(pool) == 0:
         return [], []
-    n_cap = min(MAX_BUDGET, len(pool))
+    n_cap = min(max(budgets), len(pool))
     owner = gpool["owner"] if pool_mode == "global" else None
     qlog = []
 
     # the seed set is drawn first: `base` records how many redraws it cost, and the k=0 row
     # below is written from `base`, so the draw cannot come after it
     rng = np.random.default_rng(derived_seed("init", setting, target, seed, pool_mode))
-    init, n_redraw = seed_set(pool, yp, rng, N_INIT)
+    init, n_redraw = seed_set(pool, yp, rng, n_init)
     lab = list(init)
 
     base = dict(setting=setting, target=target, pool=pool_mode, acquisition=acq, seed=seed,
                 budget=None, n_pool=len(pool), n_test=len(test), seed_redraws=n_redraw,
+                n_init=n_init, batch=batch,
                 n_test_pos=int((yte == 1).sum()), n_test_neg=int((yte == 0).sum()))
     rows = []
     if 0 in budgets:            # no labels at all: no model, so chance by the protocol's rule
@@ -303,13 +309,13 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
         cand = np.setdiff1d(pool, np.asarray(lab, int))
         if len(cand) == 0:
             break
-        picked = ask(acq, Z, yp, lab, cand, min(BATCH, n_cap - k),
+        picked = ask(acq, Z, yp, lab, cand, min(batch, n_cap - k),
                      derived_seed("q", setting, target, acq, seed, pool_mode, k) % (2 ** 31),
                      setting)
         if len(picked) == 0:
             break
         if keep_log:
-            rnd = (k - N_INIT) // BATCH + 1
+            rnd = (k - n_init) // max(batch, 1) + 1
             for i in picked:
                 qlog.append(dict(setting=setting, target=target, acquisition=acq, seed=seed,
                                  round=rnd, k_after=k + len(picked), owner=owner[i],
@@ -361,7 +367,7 @@ def ceilings(people, targets, setting, gpool=None):
 
 
 def run_target(people, target, setting, seeds, acqs, gpool=None, budgets=BUDGETS,
-               log_queries=True):
+               log_queries=True, n_init=N_INIT, batch=BATCH):
     """Both pools x every acquisition x every seed, for one target. -> (scores, queries)."""
     out, qs = [], []
     for pool_mode in POOLS:
@@ -370,14 +376,15 @@ def run_target(people, target, setting, seeds, acqs, gpool=None, budgets=BUDGETS
         for seed in seeds:
             for acq in acqs:
                 r, q = run_al(people, target, setting, acq, seed, pool_mode, gpool, budgets,
-                              log_queries)
+                              log_queries, n_init, batch)
                 out.extend(r)
                 qs.extend(q)
     return out, qs
 
 
 def run_setting(people, setting, seeds, acqs, max_targets=0, n_jobs=1, budgets=BUDGETS,
-                verbose=True, global_pool=True, log_queries=True):
+                verbose=True, global_pool=True, log_queries=True, n_init=N_INIT,
+                batch=BATCH):
     """-> (scores, query log, ceilings, eligibility table) for one sensor setting."""
     targets, sources, el = targets_and_sources(people, setting)
     if max_targets:
@@ -392,8 +399,8 @@ def run_setting(people, setting, seeds, acqs, max_targets=0, n_jobs=1, budgets=B
               f"{len(set(gpool['owner']))} participants")
     t0 = time.time()
     chunks = Parallel(n_jobs=n_jobs, prefer="processes" if n_jobs != 1 else "threads")(
-        delayed(run_target)(people, t, setting, seeds, acqs, gpool, budgets, log_queries)
-        for t in targets)
+        delayed(run_target)(people, t, setting, seeds, acqs, gpool, budgets, log_queries,
+                            n_init, batch) for t in targets)
     rows = [r for c, _ in chunks for r in c]
     qs = [q for _, c in chunks for q in c]
     cl = ceilings(people, targets, setting, gpool)
@@ -466,7 +473,20 @@ def main(argv=None):
     ap.add_argument("--seeds", type=int, default=20)
     ap.add_argument("--first_seed", type=int, default=0)
     ap.add_argument("--max_targets", type=int, default=0, help="0 = every eligible target")
-    ap.add_argument("--budgets", type=int, nargs="+", default=list(BUDGETS))
+    ap.add_argument("--budgets", type=int, nargs="+", default=None,
+                    help="budgets to SCORE at; default (0,10,20,40,80,160), or derived from "
+                         "--n_init/--budget_every/--max_budget when those are given")
+    ap.add_argument("--n_init", type=int, default=N_INIT,
+                    help="initial labels; 2 gives one positive and one negative")
+    ap.add_argument("--batch", type=int, default=BATCH, help="labels bought per round")
+    ap.add_argument("--max_budget", type=int, default=None)
+    ap.add_argument("--budget_every", type=int, default=None,
+                    help="score every N labels (the loop still steps --batch at a time); "
+                         "scoring every single round makes the table ~25x larger for no "
+                         "visible gain in the curve")
+    ap.add_argument("--tag", default=None,
+                    help="suffix the results folder, so a protocol variant cannot overwrite "
+                         "an existing run")
     ap.add_argument("--data_dir", default=None)
     ap.add_argument("--limit_people", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=1)
@@ -482,12 +502,21 @@ def main(argv=None):
                     help="Acc only, 5 targets, 1 seed -- the pre-flight check")
     a = ap.parse_args(argv)
 
+    if a.budgets is None:
+        if a.budget_every or a.max_budget or a.n_init != N_INIT or a.batch != BATCH:
+            top = a.max_budget or max(BUDGETS)
+            step = a.budget_every or max(a.batch, top // 15)
+            a.budgets = sorted({0, a.n_init,
+                                *range(step * ((a.n_init // step) + 1), top + 1, step), top})
+        else:
+            a.budgets = list(BUDGETS)
     if a.smoke:
         a.settings, a.seeds, a.max_targets = ["Acc"], 1, 5
         a.out = a.out or os.path.join(RESULTS, "smoke")
 
     from .data import DATA_DIR                                               # noqa: PLC0415
-    out = a.out or os.path.join(RESULTS, a.label.split(":")[-1].lower())
+    out = a.out or os.path.join(RESULTS, a.label.split(":")[-1].lower()
+                                + (f"_{a.tag}" if a.tag else ""))
     shards = os.path.join(out, "shards")
     os.makedirs(shards, exist_ok=True)
     if a.merge_only:
@@ -496,7 +525,8 @@ def main(argv=None):
     people = load_cohort(a.label, a.data_dir or DATA_DIR, limit=a.limit_people, verbose=True)
     seeds = list(range(a.first_seed, a.first_seed + a.seeds))
     print(f"\ncohort {len(people)} participants | label {a.label} | seeds {seeds} "
-          f"| acq {a.acq}\nsettings {a.settings} | budgets {a.budgets} | out {out}\n")
+          f"| acq {a.acq}\nsettings {a.settings} | seed {a.n_init} + {a.batch}/round "
+          f"| budgets {a.budgets}\nout {out}\n")
 
     for setting in a.settings:
         spath = os.path.join(shards, f"scores_{setting}.csv")

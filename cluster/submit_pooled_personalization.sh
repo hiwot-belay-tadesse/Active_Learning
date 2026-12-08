@@ -46,6 +46,16 @@ SEEDS=${SEEDS:-20}
 BUDGETS=${BUDGETS:-"0 10 20 40 80 160"}
 # 0 = every eligible target. Set it small (with TAG) to smoke-test a submission in minutes.
 MAX_TARGETS=${MAX_TARGETS:-0}
+# The protocol knobs. Defaults reproduce the runs already on disk: 10 seed labels, batches of
+# 10, scored at 0/10/20/40/80/160. The "incremental" variant is
+#     N_INIT=2 BATCH=1 MAX_BUDGET=150 TAG=incr
+# which starts from one positive and one negative and buys a single label per round. TAG is what
+# keeps it in its own results/<label>_<tag>/ tree -- without it the shards would overwrite the
+# existing run, which has the same filenames.
+N_INIT=${N_INIT:-}
+BATCH=${BATCH:-}
+MAX_BUDGET=${MAX_BUDGET:-}
+BUDGET_EVERY=${BUDGET_EVERY:-}
 TAG=${TAG:-}
 
 # ------------------------------------------------------------------ resources
@@ -82,6 +92,7 @@ if [ $# -eq 0 ]; then
     echo "settings : ${S[*]}"
     echo "labels   : ${#L[@]} -> ${L[*]}"
     echo "tasks    : ${#L[@]} labels x ${#S[@]} settings = $N"
+    echo "protocol : seed ${N_INIT:-10} + ${BATCH:-10}/round, to ${MAX_BUDGET:-160}${TAG:+   tag=$TAG}"
     echo "out      : $(out_for "${L[0]}")$([ ${#L[@]} -gt 1 ] && echo " ... (one tree per label)")"
     echo
 
@@ -138,6 +149,11 @@ case "$STAGE" in
           --seeds "$SEEDS" \
           --budgets $BUDGETS \
           --max_targets "$MAX_TARGETS" \
+          ${N_INIT:+--n_init "$N_INIT"} \
+          ${BATCH:+--batch "$BATCH"} \
+          ${MAX_BUDGET:+--max_budget "$MAX_BUDGET"} \
+          ${BUDGET_EVERY:+--budget_every "$BUDGET_EVERY"} \
+          ${TAG:+--tag "$TAG"} \
           --jobs "${SLURM_CPUS_PER_TASK:-$CPUS}" \
           --out "$OUT" \
           --resume

@@ -44,7 +44,10 @@ GREY = "#6b6b6b"
 
 def _grid(n, ncol=8, w=2.45, h=2.0):
     nrow = int(np.ceil(n / ncol))
-    fig, axes = plt.subplots(nrow, ncol, figsize=(w * ncol, h * nrow), squeeze=False)
+    # the header costs a fixed ~1.1 inches, so a one-row figure (Loc has 5 panels) must be
+    # given extra height or tight_layout cannot fit the axes at all
+    H = max(h * nrow, h + 1.6)
+    fig, axes = plt.subplots(nrow, ncol, figsize=(w * ncol, H), squeeze=False)
     axes = axes.ravel()
     for ax in axes[n:]:
         ax.axis("off")
@@ -65,7 +68,7 @@ def _spread(g, how):
 
 
 def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, how="sd",
-           by=None):
+           by=None, xmin=None):
     """One participant's panel: three acquisition curves, a spread band, grey dashed ceiling.
 
     `by` names what the band is computed over, purely so the caller cannot silently pass
@@ -88,6 +91,7 @@ def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, 
                             zorder=2)
     ax.axhline(0.5, color="mediumblue", lw=1.0, ls=":", zorder=1,
                label="chance (0.5)" if bold else None)
+    ax.set_xlim(left=xmin)
     ax.set_title(title, fontsize=9, fontweight="bold" if bold else "normal", pad=12)
     if sub_txt:
         # the 100%-label value, above the title rather than on top of it
@@ -98,7 +102,7 @@ def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, 
 
 
 def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, how="sd",
-                ids=None, sort="id"):
+                ids=None, sort="id", min_budget=None):
     """One panel per target participant, for ONE pool of one sensor setting.
 
     `sort="id"` lays the panels out in participant order, so the same cell holds the same person
@@ -110,6 +114,13 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     carrying legend handles.
     """
     d = long[(long.setting == setting) & (long.pool == pool)]
+    if d.empty:
+        return None
+    # k=0 is not a measurement: with no labels there is no model, and the protocol records
+    # chance. Plotting it pins every curve to an identical artificial 0.5 and compresses the
+    # range the real points live in. The first real budget is the seed set.
+    kmin = min_budget if min_budget is not None else int(d.budget[d.budget > 0].min())
+    d = d[d.budget >= kmin]
     if d.empty:
         return None
     # numbered over the whole cohort, so P7 is the same person in every figure
@@ -137,13 +148,14 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     _panel(axes[0], per_target, float(cl.mean()) if len(cl) else np.nan,
            f"MEAN (n={len(targets)})",
            f"{cl.mean():.2f}" if len(cl) else None, bold=True, acqs=acqs, how=how,
-           by="targets")
+           by="targets", xmin=kmin)
     handles, labels = axes[0].get_legend_handles_labels()
 
     for ax, t in zip(axes[1:], targets):
         c = cl.get(t, np.nan)
         _panel(ax, d[d.target == t], c, ids.get(t, t[:8]),
-               f"{c:.2f}" if np.isfinite(c) else None, acqs=acqs, how=how, by="seeds")
+               f"{c:.2f}" if np.isfinite(c) else None, acqs=acqs, how=how, by="seeds",
+               xmin=kmin)
     for i, ax in enumerate(axes[:len(targets) + 1]):
         if i % ncol == 0:
             ax.set_ylabel("test balanced accuracy", fontsize=8)
@@ -164,7 +176,8 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     fig.text(0.012, 1 - 0.28 / H, f"{setting} — {POOL_TITLE[pool]}{extra}",
              fontsize=12, fontweight="bold", ha="left", va="center")
     fig.text(0.012, 1 - 0.55 / H,
-             f"panels in participant order; grey dashed = 100% of that pool's labels; "
+             f"panels in participant order; x starts at the seed set (k={kmin}); "
+             f"grey dashed = 100% of that pool's labels; "
              f"band = ±1 {word} across seeds (MEAN panel: across participants)"
              if sort == "id" else
              f"panels sorted by best score at k={kmax}; grey dashed = 100% of that pool's "
@@ -180,7 +193,8 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     return path
 
 
-def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id"):
+def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id",
+        min_budget=None):
     """One grid per (sensor setting, pool) present in the results."""
     long = pd.read_csv(os.path.join(out, "scores_long.csv"))
     # the map covers every participant that carries the label, not just this run's targets, so
@@ -199,6 +213,7 @@ def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id"):
             # each model's figures live in its own subfolder, beside its scores and ceiling
             fdir = figures or os.path.join(out, pool, "figures")
             p = person_grid(long, st, pool, ceil, how=how, ids=ids, sort=sort,
+                            min_budget=min_budget,
                             path=os.path.join(fdir, f"person_{st}_{how}.png"))
             if p:
                 made.append(p)
@@ -213,8 +228,11 @@ if __name__ == "__main__":
     ap.add_argument("--pools", nargs="+", default=["personal", "global"])
     ap.add_argument("--band", default="sd", choices=["sd", "se"],
                     help="sd = spread of the replicates (default); se = uncertainty of the mean")
+    ap.add_argument("--min_budget", type=int, default=None,
+                    help="first budget to plot; default is the seed set (k>0), since k=0 is "
+                         "chance by definition rather than a measurement")
     ap.add_argument("--sort", default="id", choices=["id", "score"],
                     help="panel order: participant id (default) or best final score")
     a = ap.parse_args()
-    for p in run(a.out, pools=a.pools, how=a.band, sort=a.sort):
+    for p in run(a.out, pools=a.pools, how=a.band, sort=a.sort, min_budget=a.min_budget):
         print(p)
