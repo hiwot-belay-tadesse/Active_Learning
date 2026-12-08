@@ -24,6 +24,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt                                         # noqa: E402
 import numpy as np                                                      # noqa: E402
 import pandas as pd                                                     # noqa: E402
+from scipy.stats import spearmanr                                       # noqa: E402
 
 from .data import SETTINGS, canonical_ids                              # noqa: E402
 
@@ -244,3 +245,271 @@ if __name__ == "__main__":
     a = ap.parse_args()
     for p in run(a.out, pools=a.pools, how=a.band, sort=a.sort, min_budget=a.min_budget):
         print(p)
+
+
+# --------------------------------------------------------------------------------------------
+# The 100 %-label ceilings, per participant: what each pool is worth with NO budget limit.
+# This is the AL curves' asymptote, so it answers "is pooling ever better for this person?"
+# separately from "can 160 labels find it?".
+# --------------------------------------------------------------------------------------------
+PERSONAL_C, POOLED_C = "#1f6feb", "#b5503f"      # plots/personal_vs_global_lr_bars.py's pair
+INK, MUTED = "#24292f", "#6b6b6b"
+
+
+def ceiling_bars(ceil, label, path=None, ids=None, settings=None, sort="id", chance=0.5):
+    """Paired bars per participant, one row per sensor setting. -> path.
+
+    Bars are the ceiling itself rather than the gap, so the LEVEL is readable too: a participant
+    whose two bars are both at 0.55 is a different story from one at 0.95 vs 0.90, and a gap plot
+    hides that. The two dashed lines are the cohort means of each pool, so a bar can be read
+    against its own pool's average as well as against its twin.
+    """
+    settings = settings or [s for s in SETTINGS if s in set(ceil.setting)]
+    # a one-row figure must not spend the same inches on the header as a seven-row one does,
+    # or the single panel is squeezed into a strip
+    ph = 4.2 if len(settings) == 1 else 2.35
+    H = ph * len(settings) + (1.1 if len(settings) == 1 else 0.0)
+    fig, axes = plt.subplots(len(settings), 1, figsize=(15.5, H), squeeze=False)
+    axes = axes.ravel()
+    for ax, st in zip(axes, settings):
+        g = ceil[ceil.setting == st].pivot_table(index="target", columns="pool", values="bal_acc")
+        g = g.dropna(subset=["personal", "global"])
+        g["pid"] = [ids.get(u, u) for u in g.index] if ids is not None else g.index
+        if sort == "gap":
+            g = g.sort_values(g["global"] - g.personal, ascending=False)
+        elif sort == "personal":
+            g = g.sort_values("personal", ascending=False)
+        else:
+            g = g.sort_values(key=lambda s: [int(str(v)[1:]) for v in s], by="pid")
+
+        x = np.arange(len(g))
+        w = 0.40
+        ax.bar(x - w / 2, g.personal, w, color=PERSONAL_C, lw=0, zorder=2, label="personal")
+        ax.bar(x + w / 2, g["global"], w, color=POOLED_C, lw=0, zorder=2, label="global")
+        for v, c in ((g.personal.mean(), PERSONAL_C), (g["global"].mean(), POOLED_C)):
+            ax.axhline(v, color=c, lw=1.0, ls=(0, (4, 3)), zorder=1, alpha=0.9)
+            ax.annotate(f"{v:.3f}", xy=(1.002, v), xycoords=("axes fraction", "data"),
+                        fontsize=7.5, color=c, va="center", annotation_clip=False)
+        ax.axhline(chance, color=MUTED, lw=1.0, ls=":", zorder=1)
+        ax.set_xticks(x)
+        ax.set_xticklabels(g.pid, fontsize=6.5, rotation=90)
+        ax.set_xlim(-0.8, len(g) - 0.2)
+        ax.set_ylim(min(0.45, float(min(g.personal.min(), g["global"].min())) - 0.03), 1.0)
+        ax.grid(axis="y", color="0.92", lw=0.7)
+        ax.set_axisbelow(True)
+        d = g["global"] - g.personal
+        ax.set_title(f"{st}   n={len(g)}   global - personal {d.mean():+.3f}, "
+                     f"global better for {int((d > 0).sum())}/{len(g)}",
+                     fontsize=9.5, fontweight="bold", loc="left", color=INK)
+        ax.tick_params(axis="y", labelsize=8)
+    top = 1 - 0.18 / H           # the header is sized in INCHES, not figure fraction
+    fig.suptitle(f"100 %-label ceilings per participant - {label}", fontsize=13,
+                 fontweight="bold", y=top)
+    fig.text(0.5, top - 0.30 / H, "every label in that pool is bought; no acquisition, no "
+                                  "budget.   dotted = chance;   dashed = each pool's cohort mean",
+             ha="center", va="top", fontsize=9, color=MUTED)
+    h = [plt.Rectangle((0, 0), 1, 1, color=c, label=t)
+         for c, t in ((PERSONAL_C, "personal pool"), (POOLED_C, "global pool"))]
+    fig.legend(handles=h, loc="upper center", bbox_to_anchor=(0.5, top - 0.52 / H),
+               ncol=2, frameon=False, fontsize=9.5)
+    fig.supylabel("test balanced accuracy", fontsize=10, color=INK, x=0.006)
+    fig.tight_layout(rect=(0.012, 0, 0.985, top - 0.80 / H))
+    if path:
+        fig.savefig(path, dpi=160, facecolor="white", bbox_inches="tight")
+        plt.close(fig)
+    return path
+
+
+def ceiling_diff(ceil, label, path=None, ids=None, settings=None, sort="gap"):
+    """The same ceilings as a signed difference: one bar per participant, global - personal.
+
+    Diverging by sign rather than by series: a bar above zero is painted the global pool's hue
+    and one below it the personal pool's, so the two figures stay readable together. Sorted by
+    the gap, which turns the cohort into a profile -- how many are helped, how many hurt, and by
+    how much -- at the cost of the level, which `ceiling_bars` keeps.
+    """
+    settings = settings or [s for s in SETTINGS if s in set(ceil.setting)]
+    ph = 4.2 if len(settings) == 1 else 2.35
+    H = ph * len(settings) + (1.1 if len(settings) == 1 else 0.0)
+    fig, axes = plt.subplots(len(settings), 1, figsize=(15.5, H), squeeze=False)
+    axes = axes.ravel()
+    for ax, st in zip(axes, settings):
+        g = ceil[ceil.setting == st].pivot_table(index="target", columns="pool", values="bal_acc")
+        g = g.dropna(subset=["personal", "global"])
+        g["pid"] = [ids.get(u, u) for u in g.index] if ids is not None else g.index
+        g["d"] = g["global"] - g.personal
+        g = (g.sort_values("d", ascending=False) if sort == "gap"
+             else g.sort_values(key=lambda s: [int(str(v)[1:]) for v in s], by="pid"))
+
+        x = np.arange(len(g))
+        ax.bar(x, g.d, 0.72, lw=0, zorder=2,
+               color=[POOLED_C if v > 0 else PERSONAL_C for v in g.d])
+        ax.axhline(0, color=INK, lw=1.0, zorder=3)
+        ax.axhline(g.d.mean(), color=MUTED, lw=1.0, ls=(0, (4, 3)), zorder=1)
+        ax.annotate(f"mean {g.d.mean():+.3f}", xy=(1.002, g.d.mean()),
+                    xycoords=("axes fraction", "data"), fontsize=7.5, color=MUTED,
+                    va="center", annotation_clip=False)
+        ax.set_xticks(x)
+        ax.set_xticklabels(g.pid, fontsize=6.5, rotation=90)
+        ax.set_xlim(-0.8, len(g) - 0.2)
+        lim = float(np.abs(g.d).max()) * 1.12
+        ax.set_ylim(-lim, lim)
+        ax.grid(axis="y", color="0.92", lw=0.7)
+        ax.set_axisbelow(True)
+        ax.set_title(f"{st}   n={len(g)}   mean {g.d.mean():+.3f}   "
+                     f"pooling helps {int((g.d > 0).sum())}, hurts {int((g.d < 0).sum())}",
+                     fontsize=9.5, fontweight="bold", loc="left", color=INK)
+        ax.tick_params(axis="y", labelsize=8)
+    top = 1 - 0.18 / H
+    fig.suptitle(f"What the global pool is worth per participant, at 100 % labels - {label}",
+                 fontsize=13, fontweight="bold", y=top)
+    fig.text(0.5, top - 0.30 / H,
+             "global ceiling minus personal ceiling.   above zero = that person is better served "
+             "by the cohort's labels than by their own",
+             ha="center", va="top", fontsize=9, color=MUTED)
+    h = [plt.Rectangle((0, 0), 1, 1, color=POOLED_C, label="global pool better"),
+         plt.Rectangle((0, 0), 1, 1, color=PERSONAL_C, label="personal pool better")]
+    fig.legend(handles=h, loc="upper center", bbox_to_anchor=(0.5, top - 0.52 / H),
+               ncol=2, frameon=False, fontsize=9.5)
+    fig.supylabel("global - personal (balanced accuracy)", fontsize=10, color=INK, x=0.006)
+    fig.tight_layout(rect=(0.012, 0, 0.985, top - 0.80 / H))
+    if path:
+        fig.savefig(path, dpi=160, facecolor="white", bbox_inches="tight")
+        plt.close(fig)
+    return path
+
+
+def hurt_profile(ceil, label, setting="EF", path=None, ids=None, annotate=0.10):
+    """Were the participants pooling hurts already doing well on their own?
+
+    Panel A puts the gap against the personal ceiling, so "hurt" and "already good" can be read
+    as one relationship rather than two lists. Panel B is a dumbbell for the hurt participants
+    only -- personal dot, global dot, the line between them is the loss -- which keeps the LEVEL
+    visible: a 0.09 loss from 0.97 is a different claim from a 0.09 loss from 0.55.
+    """
+    g = ceil[ceil.setting == setting].pivot_table(index="target", columns="pool",
+                                                  values="bal_acc").dropna()
+    g["pid"] = [ids.get(u, u) for u in g.index] if ids is not None else g.index
+    g["d"] = g["global"] - g.personal
+    hurt, helped = g[g.d < 0], g[g.d > 0]
+
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(13.8, 5.8),
+                                 gridspec_kw=dict(width_ratios=[1.25, 1.0]))
+
+    # --- A. gap vs personal ceiling -------------------------------------------------------
+    ax.axhline(0, color=INK, lw=1.0, zorder=3)
+    ax.scatter(helped.personal, helped.d, s=70, color=POOLED_C, edgecolors="white", lw=1.2,
+               zorder=2, label=f"pooling helps ({len(helped)})")
+    ax.scatter(hurt.personal, hurt.d, s=70, color=PERSONAL_C, edgecolors="white", lw=1.2,
+               zorder=2, label=f"pooling hurts ({len(hurt)})")
+    b, a = np.polyfit(g.personal, g.d, 1)
+    xs = np.linspace(g.personal.min(), g.personal.max(), 50)
+    ax.plot(xs, a + b * xs, color=MUTED, lw=1.4, ls=(0, (4, 3)), zorder=1)
+    # Only the movers are named here. The cluster around zero is ~20 points inside 0.05 of
+    # balanced accuracy and labelling it produces unreadable overstrike; panel B names every
+    # hurt participant anyway, so nothing is lost.
+    named = pd.concat([g[g.d > annotate], hurt.nsmallest(3, "d")])
+    placed = []                                   # (x, y) in axes fraction, for collision checks
+    xr = (g.personal.max() - g.personal.min()) or 1.0
+    yr = (g.d.max() - g.d.min()) or 1.0
+    for _, r in named.iterrows():
+        fx, fy = (r.personal - g.personal.min()) / xr, (r.d - g.d.min()) / yr
+        dx, dy = (7, 3)
+        for ox, oy in ((7, 3), (7, -9), (-26, 3), (-26, -9), (7, 11)):
+            cand = (fx + ox / 420.0, fy + oy / 300.0)
+            if all(abs(cand[0] - q[0]) > 0.055 or abs(cand[1] - q[1]) > 0.040 for q in placed):
+                dx, dy = ox, oy
+                placed.append(cand)
+                break
+        else:
+            placed.append((fx + 7 / 420.0, fy + 3 / 300.0))
+        ax.annotate(r.pid, (r.personal, r.d), textcoords="offset points", xytext=(dx, dy),
+                    fontsize=7.5, color=POOLED_C if r.d > 0 else PERSONAL_C)
+    ax.text(0.02, 0.10, f"labelled: gains over {annotate:+.2f} and the 3 biggest losses;\n"
+                        f"every participant pooling hurts is named in B",
+            transform=ax.transAxes, fontsize=8, color=MUTED, va="bottom")
+    rho = spearmanr(g.personal, g.d)
+    ax.set_xlabel("personal ceiling (100 % of the target's own labels)", fontsize=10)
+    ax.set_ylabel("global ceiling $-$ personal ceiling", fontsize=10)
+    ax.set_title("A. who pooling helps, against how well they already did",
+                 fontsize=11, fontweight="bold", loc="left", color=INK)
+    ax.text(0.02, 0.03, f"Spearman $\\rho$ = {rho.statistic:.2f}  (p = {rho.pvalue:.1e})",
+            transform=ax.transAxes, fontsize=9, color=MUTED, va="bottom")
+    ax.legend(frameon=False, fontsize=9, loc="upper right")
+    ax.grid(color="0.92", lw=0.7)
+    ax.set_axisbelow(True)
+
+    # --- B. the hurt, as a dumbbell -------------------------------------------------------
+    h = hurt.sort_values("personal")
+    y = np.arange(len(h))
+    bx.hlines(y, h.personal, h["global"], color="0.75", lw=2.2, zorder=1)
+    bx.scatter(h.personal, y, s=58, color=PERSONAL_C, zorder=2, label="personal")
+    bx.scatter(h["global"], y, s=58, color=POOLED_C, zorder=2, label="global")
+    bx.set_yticks(y)
+    bx.set_yticklabels(h.pid, fontsize=8)
+    bx.set_ylim(-1.6, len(h) - 0.3)
+    bx.axvline(g.personal.mean(), color=PERSONAL_C, lw=1.0, ls=(0, (4, 3)), zorder=0, alpha=0.8)
+    bx.axvline(0.5, color=MUTED, lw=1.0, ls=":", zorder=0)
+    for yy, v in zip(y, h.d):
+        bx.annotate(f"{v:+.3f}", xy=(1.004, yy), xycoords=("axes fraction", "data"),
+                    fontsize=7.5, color=MUTED, va="center", annotation_clip=False)
+    bx.set_xlabel("ceiling (balanced accuracy)", fontsize=10)
+    bx.set_title(f"B. the {len(h)} pooling hurts - where they started",
+                 fontsize=11, fontweight="bold", loc="left", color=INK)
+    bx.text(0.02, 0.965, f"dashed = cohort mean personal ceiling ({g.personal.mean():.3f});"
+                         f"   dotted = chance\nnumbers at right = the loss",
+            transform=bx.transAxes, fontsize=8, color=MUTED, va="top")
+    bx.legend(frameon=False, fontsize=9, loc="lower left", bbox_to_anchor=(0.02, 0.02))
+    bx.grid(axis="x", color="0.92", lw=0.7)
+    bx.set_axisbelow(True)
+
+    fig.suptitle(f"Does pooling only hurt the participants who were already fine? - "
+                 f"{label}, {setting}, 100 % labels", fontsize=13, fontweight="bold", y=0.985)
+    fig.tight_layout(rect=(0, 0, 0.985, 0.955))
+    if path:
+        fig.savefig(path, dpi=160, facecolor="white", bbox_inches="tight")
+        plt.close(fig)
+    return path
+
+
+def hurt_dumbbell(ceil, label, setting="EF", path=None, ids=None):
+    """The participants pooling hurts, on their own: personal dot, global dot, line = the loss.
+
+    `hurt_profile`'s panel B as a figure of its own. The x-axis runs the full 0.5-1.0 range
+    rather than zooming on the data, because the point is WHERE these people already were --
+    a zoomed axis would make a 0.01 loss look like a cliff.
+    """
+    g = ceil[ceil.setting == setting].pivot_table(index="target", columns="pool",
+                                                  values="bal_acc").dropna()
+    g["pid"] = [ids.get(u, u) for u in g.index] if ids is not None else g.index
+    g["d"] = g["global"] - g.personal
+    h = g[g.d < 0].sort_values("personal")
+
+    fig, ax = plt.subplots(figsize=(10.5, 0.42 * len(h) + 2.2))
+    y = np.arange(len(h))
+    ax.hlines(y, h.personal, h["global"], color="0.78", lw=2.6, zorder=1)
+    ax.scatter(h.personal, y, s=84, color=PERSONAL_C, zorder=2, label="personal pool")
+    ax.scatter(h["global"], y, s=84, color=POOLED_C, zorder=2, label="global pool")
+    ax.axvline(g.personal.mean(), color=PERSONAL_C, lw=1.1, ls=(0, (4, 3)), zorder=0, alpha=0.8)
+    ax.axvline(0.5, color=MUTED, lw=1.1, ls=":", zorder=0)
+    for yy, v in zip(y, h.d):
+        ax.annotate(f"{v:+.3f}", xy=(1.006, yy), xycoords=("axes fraction", "data"),
+                    fontsize=8.5, color=MUTED, va="center", annotation_clip=False)
+    ax.set_yticks(y)
+    ax.set_yticklabels(h.pid, fontsize=9)
+    ax.set_ylim(-0.8, len(h) - 0.2)
+    ax.set_xlim(0.48, 1.02)
+    ax.set_xlabel("ceiling: test balanced accuracy at 100 % of that pool's labels", fontsize=10)
+    ax.grid(axis="x", color="0.92", lw=0.7)
+    ax.set_axisbelow(True)
+    ax.legend(frameon=False, fontsize=9.5, loc="lower left", bbox_to_anchor=(0.01, 0.01))
+    ax.set_title(f"The {len(h)} participants pooling hurts - and where they already were\n"
+                 f"{label}, {setting}   |   all but one were above {h.personal.nsmallest(2).iloc[1]:.2f} "
+                 f"on their own data; cohort mean personal ceiling {g.personal.mean():.3f} (dashed), "
+                 f"chance dotted",
+                 fontsize=11, fontweight="bold", loc="left", color=INK)
+    fig.tight_layout(rect=(0, 0, 0.955, 1))
+    if path:
+        fig.savefig(path, dpi=160, facecolor="white", bbox_inches="tight")
+        plt.close(fig)
+    return path

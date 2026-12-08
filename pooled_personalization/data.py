@@ -273,3 +273,13 @@ def derived_seed(*parts):
     """Deterministic seed from strings/ints. Python salts str hashing per process, so hash()
     here would make --resume stitch replicates from different distributions."""
     return zlib.crc32("|".join(str(x) for x in parts).encode()) & 0x7FFFFFFF
+
+
+def query_log(out):
+    """-> the per-purchase log of `out`, gzipped or not.
+
+    merge() writes queries_long.csv.gz; runs from before that wrote queries_long.csv. Readers
+    call this instead of hard-coding either, so an old results tree still opens.
+    """
+    gz = os.path.join(out, "queries_long.csv.gz")
+    return gz if os.path.exists(gz) else os.path.join(out, "queries_long.csv")

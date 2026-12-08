@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-from .data import SETTINGS
+from .data import SETTINGS, query_log
 
 KEY = ["setting", "target", "acquisition", "budget", "seed"]
 BASE = "personal"
@@ -226,7 +226,7 @@ def per_pool(out, long, ceil=None):
 def run(out, long=None, el=None, q=None):
     long = pd.read_csv(os.path.join(out, "scores_long.csv")) if long is None else long
     el = pd.read_csv(os.path.join(out, "participants.csv")) if el is None else el
-    qpath = os.path.join(out, "queries_long.csv")
+    qpath = query_log(out)
     if q is None and os.path.exists(qpath):
         q = pd.read_csv(qpath)
     cpath = os.path.join(out, "ceilings.csv")

@@ -24,18 +24,28 @@ CHANCE = 0.5
 def make_model(setting, seed=0):
     """Pipeline for one sensor setting. Every step is fitted on training rows only.
 
-    EF gets a mean imputer first -- the protocol's "fill missing feature values with the
-    training mean" -- with keep_empty_features=True so a column that is entirely missing inside
-    one training subset becomes a constant instead of being dropped, which would silently change
-    the matrix width between conditions.
-    Single-sensor settings never reach the imputer: their NaN rows are already gone.
+    EF standardises FIRST, on each column's non-missing values, and only then sets every
+    missing value to 0. StandardScaler ignores NaN when it computes mean and sd and passes NaN
+    through, so a missing entry lands exactly at the column mean in standardised units.
+
+    The order matters and the obvious one is wrong. Imputing the mean and THEN standardising
+    also puts the missing entries at 0, but the scaler's sd is computed over the imputed column,
+    where the filled copies of the mean shrink it to s * sqrt(m / n). Every OBSERVED value is
+    then inflated by sqrt(n / m) -- 2.2x for a column seen in 2 of 10 bought rows, which is a
+    routine case at the small budgets. Scaling before the fill removes that dependence on how
+    much of the column happened to be missing.
+
+    keep_empty_features=True keeps a column that is entirely missing inside one training subset
+    as a constant instead of dropping it, which would silently change the matrix width between
+    conditions. Single-sensor settings have no NaN by construction (data.Person.valid drops
+    those rows), so they get the scaler alone and are unaffected by any of this.
     """
-    steps = []
+    steps = [("scale", StandardScaler())]
     if setting == EF:
-        steps.append(("impute", SimpleImputer(strategy="mean", keep_empty_features=True)))
-    steps += [("scale", StandardScaler()),
-              ("lr", LogisticRegression(C=1.0, class_weight="balanced", max_iter=MAX_ITER,
-                                        random_state=seed))]
+        steps.append(("zero", SimpleImputer(strategy="constant", fill_value=0.0,
+                                            keep_empty_features=True)))
+    steps.append(("lr", LogisticRegression(C=1.0, class_weight="balanced", max_iter=MAX_ITER,
+                                           random_state=seed)))
     return Pipeline(steps)
 
 
@@ -51,6 +61,8 @@ def fit_model(setting, Xtr, ytr, seed=0):
     m = make_model(setting, seed)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", ConvergenceWarning)
+        # an all-NaN column makes StandardScaler divide by nan before `zero` fills it
+        warnings.simplefilter("ignore", RuntimeWarning)
         m.fit(Xtr, ytr)
     return m, False
 

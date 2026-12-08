@@ -418,7 +418,8 @@ def merge(out):
     shards = os.path.join(out, "shards")
     sfiles = sorted(glob.glob(os.path.join(shards, "scores_*.csv")))
     pfiles = sorted(glob.glob(os.path.join(shards, "participants_*.csv")))
-    qfiles = sorted(glob.glob(os.path.join(shards, "queries_*.csv")))
+    qfiles = sorted(glob.glob(os.path.join(shards, "queries_*.csv"))
+                    + glob.glob(os.path.join(shards, "queries_*.csv.gz")))
     cfiles = sorted(glob.glob(os.path.join(shards, "ceilings_*.csv")))
     if not sfiles:
         print(f"no shards under {shards}")
@@ -439,11 +440,20 @@ def merge(out):
         print(f"  {pool}/: {len(sub)} rows")
     if qfiles:
         q = pd.concat([pd.read_csv(f) for f in qfiles], ignore_index=True)
-        q.to_csv(os.path.join(out, "queries_long.csv"), index=False)
-        gd = os.path.join(out, "global")      # only the global arm buys from anyone
-        os.makedirs(gd, exist_ok=True)
-        q.to_csv(os.path.join(gd, "queries_long.csv"), index=False)
-        print(f"  query log: {len(q)} purchases -> queries_long.csv")
+        # ONE copy, gzipped. The log is the largest artefact by an order of magnitude (650 MB
+        # plain for a 7-setting label) and it is mostly repeated uuids, so gzip takes ~10x off.
+        # It used to be written again under global/ as well; nothing ever read that copy --
+        # every reader in this package resolves the top-level path through `query_log` -- so it
+        # was a straight doubling of the biggest file on disk.
+        qpath = os.path.join(out, "queries_long.csv.gz")
+        q.to_csv(qpath, index=False)
+        for stale in (os.path.join(out, "queries_long.csv"),
+                      os.path.join(out, "global", "queries_long.csv")):
+            if os.path.exists(stale):
+                os.remove(stale)              # left by a run from before this changed
+                print(f"  removed superseded {os.path.relpath(stale, out)}")
+        print(f"  query log: {len(q)} purchases -> queries_long.csv.gz "
+              f"({os.path.getsize(qpath) / 1e6:.0f} MB)")
     if cfiles:
         c = pd.concat([pd.read_csv(f) for f in cfiles], ignore_index=True)
         c.to_csv(os.path.join(out, "ceilings.csv"), index=False)
@@ -560,7 +570,7 @@ def main(argv=None):
         os.replace(tmp, spath)
         el.to_csv(os.path.join(shards, f"participants_{setting}.csv"), index=False)
         if len(q):
-            qp = os.path.join(shards, f"queries_{setting}.csv")
+            qp = os.path.join(shards, f"queries_{setting}.csv.gz")
             q.to_csv(qp + ".tmp", index=False)
             os.replace(qp + ".tmp", qp)
         if len(cl):
