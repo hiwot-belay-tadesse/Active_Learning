@@ -5,6 +5,7 @@
 #   ./cluster/submit_pooled_personalization.sh                  # 7 run tasks + finalize
 #   DRY=1 ./cluster/submit_pooled_personalization.sh            # print the commands, submit nothing
 #   SETTINGS="Acc EF" ./cluster/submit_pooled_personalization.sh         # just two settings
+#   DATASET=arwise ./cluster/submit_pooled_personalization.sh   # the ArWISE cohort instead
 #   #   SEEDS=1 MAX_TARGETS=5 SETTINGS=Acc TAG=smoke ./cluster/submit_pooled_personalization.sh
 #
 # WHY ONE TASK PER SENSOR SETTING, and not per target or per seed:
@@ -31,6 +32,30 @@
 set -euo pipefail
 
 # ------------------------------------------------------------------ the experiment
+# Which corpus. Everything below that is corpus-specific -- the sensor settings, the labels,
+# the protocol and the resources -- picks its default from this, so switching datasets is one
+# variable rather than five. Anything set explicitly still wins.
+#   extrasensory  60 participants, one row per MINUTE, 7 sensor settings, pools of ~4k rows
+#   arwise         9 participants, one row per BURST (the 5 CSV rows the feature generator
+#                  emits per watch wake-up collapse to one), 6 settings, pools of ~200-330
+DATASET=${DATASET:-extrasensory}
+
+if [ "$DATASET" = "arwise" ]; then
+    SETTINGS=${SETTINGS:-"Acc Gyro Att Loc Clock EF"}
+    # labels present in >= 5 of the 9 participants; screen with
+    #   $AL_PYTHON -m pooled_personalization.arwise
+    LABELS=${LABELS:-${LABEL:-"label:Work label:Relax label:Eat label:Walk label:Socialize label:Drive"}}
+    # the pools are an order of magnitude smaller than ExtraSensory's, so the ladder starts
+    # finer and 160 is already most of a participant's pool rather than 4% of it
+    N_INIT=${N_INIT:-5}
+    BATCH=${BATCH:-5}
+    BUDGETS=${BUDGETS:-"0 5 10 20 40 80 160"}
+    # 9 files and ~2.3k labelled bursts: minutes, not hours. EF is 38 columns, not 175.
+    CPUS=${CPUS:-4}
+    TIME=${TIME:-0-06:00}
+    MEM=${MEM:-8000}
+fi
+
 SETTINGS=${SETTINGS:-"Acc Gyro WAcc Loc Aud PS EF"}
 # One or more target labels. With several, the array indexes (LABEL x SETTING) pairs and each
 # label gets its own results/<label>/ tree. Screen first -- most of ExtraSensory's 51 labels have
@@ -94,7 +119,11 @@ MEM=${MEM:-32000}
 : "${AL_PYTHON:?set it to your python, e.g. export AL_PYTHON=\$HOME/.conda/envs/AL2/bin/python}"
 
 out_for() {   # label -> results folder, one tree per label
-    echo "pooled_personalization/results/$(echo "${1#label:}" \
+    # must match experiment.py's own default, which prefixes any non-ExtraSensory corpus so
+    # two datasets sharing a label name cannot write into the same tree
+    pre=""
+    [ "$DATASET" != "extrasensory" ] && pre="${DATASET}_"
+    echo "pooled_personalization/results/${pre}$(echo "${1#label:}" \
           | tr '[:upper:]' '[:lower:]')${TAG:+_$TAG}"
 }
 
@@ -106,6 +135,7 @@ if [ $# -eq 0 ]; then
     read -r -a L <<< "$LABELS"
     N=$(( ${#S[@]} * ${#L[@]} ))
 
+    echo "dataset  : $DATASET"
     echo "settings : ${S[*]}"
     echo "labels   : ${#L[@]} -> ${L[*]}"
     echo "tasks    : ${#L[@]} labels x ${#S[@]} settings = $N"
@@ -161,6 +191,7 @@ case "$STAGE" in
       # --resume makes a requeued or resubmitted task a no-op once its shard exists, so the
       # whole array can be resubmitted after a partial failure without redoing finished work.
       exec "$AL_PYTHON" -u -m pooled_personalization.experiment \
+          --dataset "$DATASET" \
           --label "$LABEL" \
           --settings "$SETTING" \
           --acq $ACQ \

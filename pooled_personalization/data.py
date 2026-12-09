@@ -228,13 +228,19 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
 
 
 # --------------------------------------------------------------------------- eligibility
-def eligibility(people, setting):
+def eligibility(people, setting, thr=None):
     """One row per participant: label counts and whether they can be a target for `setting`.
 
     Target eligibility (fixed in advance): >= 30 positives and >= 30 negatives in the test set
     and >= 30 positives in the pool, all counted after the sensor's NaN rows are dropped.
     A participant with no usable rows at all for the sensor is unusable as a source too.
+
+    `thr` overrides those three counts for a dataset at a different scale -- an ArWISE
+    participant carries ~250 labelled BURSTS where an ExtraSensory one carries ~5,000 minutes,
+    so 30 test positives would there demand a 40% positive rate. The numbers in force are
+    written into every row of the returned table, so a results tree records its own rule.
     """
+    tp, tn, pp = thr or (MIN_TEST_POS, MIN_TEST_NEG, MIN_POOL_POS)
     rows = []
     for u, p in people.items():
         ppos, pneg = p.counts(setting, "pool")
@@ -244,12 +250,12 @@ def eligibility(people, setting):
         if n_valid == 0:
             why.append("no rows with this sensor")
         else:
-            if tpos < MIN_TEST_POS:
-                why.append(f"test positives {tpos} < {MIN_TEST_POS}")
-            if tneg < MIN_TEST_NEG:
-                why.append(f"test negatives {tneg} < {MIN_TEST_NEG}")
-            if ppos < MIN_POOL_POS:
-                why.append(f"pool positives {ppos} < {MIN_POOL_POS}")
+            if tpos < tp:
+                why.append(f"test positives {tpos} < {tp}")
+            if tneg < tn:
+                why.append(f"test negatives {tneg} < {tn}")
+            if ppos < pp:
+                why.append(f"pool positives {ppos} < {pp}")
         rows.append(dict(
             uuid=u, setting=setting, n_rows_file=p.n_rows_file, n_labelled=len(p.y),
             n_unlabeled=p.n_unlabeled, n_pos=int((p.y == 1).sum()), n_neg=int((p.y == 0).sum()),
@@ -257,6 +263,7 @@ def eligibility(people, setting):
             n_test=len(p.idx(setting, "test")), n_gap=int(p.gap.sum()),
             pool_pos=ppos, pool_neg=pneg, test_pos=tpos, test_neg=tneg,
             usable_as_source=n_valid > 0 and ppos > 0,
+            min_test_pos=tp, min_test_neg=tn, min_pool_pos=pp,
             eligible_target=not why, reason="; ".join(why) or "eligible"))
     if not rows:
         raise SystemExit(f"eligibility({setting!r}): the cohort is empty -- load_cohort returned "
@@ -264,8 +271,8 @@ def eligibility(people, setting):
     return pd.DataFrame(rows).sort_values("uuid").reset_index(drop=True)
 
 
-def targets_and_sources(people, setting):
-    el = eligibility(people, setting)
+def targets_and_sources(people, setting, thr=None):
+    el = eligibility(people, setting, thr)
     return (list(el.loc[el.eligible_target, "uuid"]),
             list(el.loc[el.usable_as_source, "uuid"]), el)
 
@@ -294,3 +301,37 @@ def query_log(out):
     """
     gz = os.path.join(out, "queries_long.csv.gz")
     return gz if os.path.exists(gz) else os.path.join(out, "queries_long.csv")
+
+
+# --------------------------------------------------------------------------- datasets
+@dataclass
+class Dataset:
+    """What experiment.py needs to know to run on a corpus: how to read it, what the sensor
+    settings are, which labels are plausible targets and how small a target may be.
+
+    The AL loop, the acquisitions, the model and the ceilings are dataset-independent; only
+    these five things differ. `ef` is "EF" for every dataset so model.py's EF branch -- scale
+    on observed values, then zero-fill -- needs no dispatch.
+    """
+    name: str
+    settings: tuple
+    labels: tuple
+    data_dir: str
+    load: callable
+    thresholds: tuple                   # (min_test_pos, min_test_neg, min_pool_pos)
+    clock_prefixes: tuple               # what --no_clock strips
+
+
+def dataset(name="extrasensory"):
+    """-> the Dataset record for `name`. Imported lazily: arwise imports FROM this module."""
+    name = name.lower()
+    if name in ("extrasensory", "es"):
+        return Dataset("extrasensory", SETTINGS, tuple(LABELS), DATA_DIR, load_cohort,
+                       (MIN_TEST_POS, MIN_TEST_NEG, MIN_POOL_POS), PS_CONTEXT_PREFIXES)
+    if name == "arwise":
+        from . import arwise                                              # noqa: PLC0415
+        return Dataset("arwise", arwise.SETTINGS, tuple(arwise.LABELS), arwise.DATA_DIR,
+                       arwise.load_cohort,
+                       (arwise.MIN_TEST_POS, arwise.MIN_TEST_NEG, arwise.MIN_POOL_POS),
+                       arwise.CLOCK_PREFIXES)
+    raise SystemExit(f"unknown dataset {name!r} (extrasensory | arwise)")

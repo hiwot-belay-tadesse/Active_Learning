@@ -257,6 +257,9 @@ dry_personal:
 # and one anywhere in the cohort. The submit script owns the SLURM shape (one array task per
 # sensor setting, then an afterok finalize), so these targets only pass settings through -- every
 # variable it reads is an env var, which is why they are exported rather than passed as flags.
+# extrasensory (default) | arwise. Leave PP_SETTINGS/PP_LABELS empty to take that dataset's
+# own defaults; see cluster/submit_pooled_personalization.sh.
+PP_DATASET  ?= extrasensory
 PP_SETTINGS ?= Acc Gyro WAcc Loc Aud PS EF
 # the six target labels: workplace, home, meeting, sleeping, lying down, computer work
 PP_LABELS   ?= label:LOC_main_workplace label:LOC_home label:IN_A_MEETING label:SLEEPING label:LYING_DOWN label:COMPUTER_WORK
@@ -279,11 +282,26 @@ PP_NOCLOCK  ?=
 PP_BUDGETS  ?=
 # 1 = personal arm only (no global pool, no query log)
 PP_PERSONAL ?=
-PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" LABELS="$(PP_LABELS)" \
+PP_ENV       = AL_PYTHON=$(PY) DATASET=$(PP_DATASET) \
+	           SETTINGS="$(PP_SETTINGS)" LABELS="$(PP_LABELS)" \
 	           SEEDS=$(PP_SEEDS) \
 	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM) \
 	           N_INIT=$(PP_NINIT) BATCH=$(PP_BATCH) MAX_BUDGET=$(PP_MAXB) TAG=$(PP_TAG) \
 	           NO_CLOCK=$(PP_NOCLOCK) NO_GLOBAL=$(PP_PERSONAL) BUDGETS="$(PP_BUDGETS)"
+
+# ArWISE: the same protocol on the burst-level cohort. PP_SETTINGS/PP_LABELS are blanked so the
+# submit script supplies ArWISE's own, which are not ExtraSensory's. The resources are set here
+# rather than left to the script's defaults because PP_ENV always passes CPUS/TIME/MEM, so the
+# script's `${CPUS:-4}` fallbacks can never fire through make. 9 files and ~2.3k labelled
+# bursts against ExtraSensory's 60 files and ~340 MB of features: minutes, not hours.
+PP_ARWISE = PP_DATASET=arwise PP_SETTINGS= PP_LABELS= PP_TAG=burst \
+            PP_CPUS=4 PP_TIME=0-06:00 PP_MEM=8000
+
+submit_arwise:
+	$(MAKE) submit_pooled $(PP_ARWISE)
+
+dry_arwise:
+	@$(MAKE) dry_pooled $(PP_ARWISE)
 
 submit_pooled:
 	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'

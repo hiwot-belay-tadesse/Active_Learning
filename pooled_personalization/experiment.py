@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 
-from .data import (LABELS, PS_CONTEXT_PREFIXES, SETTINGS, derived_seed, load_cohort,
+from .data import (LABELS, PS_CONTEXT_PREFIXES, SETTINGS, dataset, derived_seed, load_cohort,
                    targets_and_sources)
 from .model import CHANCE, fit_score, make_model
 
@@ -386,9 +386,13 @@ def run_target(people, target, setting, seeds, acqs, gpool=None, budgets=BUDGETS
 
 def run_setting(people, setting, seeds, acqs, max_targets=0, n_jobs=1, budgets=BUDGETS,
                 verbose=True, global_pool=True, log_queries=True, n_init=N_INIT,
-                batch=BATCH):
-    """-> (scores, query log, ceilings, eligibility table) for one sensor setting."""
-    targets, sources, el = targets_and_sources(people, setting)
+                batch=BATCH, thr=None):
+    """-> (scores, query log, ceilings, eligibility table) for one sensor setting.
+
+    `thr` is the (test_pos, test_neg, pool_pos) eligibility floor; None keeps ExtraSensory's
+    30/30/30. It is the only dataset-dependent argument the loop takes.
+    """
+    targets, sources, el = targets_and_sources(people, setting, thr)
     if max_targets:
         targets = targets[:max_targets]
     if verbose:
@@ -489,18 +493,28 @@ def merge(out):
         print(f"  ceilings: {len(c)} rows -> ceilings.csv"
               + (f"  MISSING for {miss}" if miss else "  (both models, every setting)"))
     have = set(long.setting.unique())
-    missing = [s for s in SETTINGS if s not in have]
-    print(f"merged {len(sfiles)} shards -> {len(long)} rows")
-    print(f"settings present: {sorted(have, key=SETTINGS.index)}"
-          + (f" | MISSING: {missing}" if missing else " | all seven"))
+    # which settings SHOULD be here depends on the corpus, and merge() is handed only a
+    # directory. Each shard carries a `dataset` column for exactly this; a tree written before
+    # that column existed is ExtraSensory by construction, since it was the only corpus.
+    name = (long.dataset.dropna().iloc[0] if "dataset" in long and long.dataset.notna().any()
+            else "extrasensory")
+    order = dataset(name).settings
+    missing = [s for s in order if s not in have]
+    print(f"merged {len(sfiles)} shards -> {len(long)} rows  [{name}]")
+    print(f"settings present: {sorted(have, key=lambda z: order.index(z) if z in order else 99)}"
+          + (f" | MISSING: {missing}" if missing else f" | all {len(order)}"))
     return long, el
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--label", default=LABELS[0])
-    ap.add_argument("--settings", nargs="+", default=list(SETTINGS))
+    ap.add_argument("--dataset", default="extrasensory", choices=["extrasensory", "arwise"],
+                    help="which corpus. arwise reads one burst per row (the 5 CSV rows the "
+                         "feature generator emits per watch wake-up collapse to the one built "
+                         "from every reading), so a label budget is a real annotation request")
+    ap.add_argument("--label", default=None)
+    ap.add_argument("--settings", nargs="+", default=None)
     ap.add_argument("--acq", nargs="+", default=list(ACQUISITIONS))
     ap.add_argument("--seeds", type=int, default=20)
     ap.add_argument("--first_seed", type=int, default=0)
@@ -541,6 +555,12 @@ def main(argv=None):
     ap.add_argument("--smoke", action="store_true",
                     help="Acc only, 5 targets, 1 seed -- the pre-flight check")
     a = ap.parse_args(argv)
+    ds = dataset(a.dataset)
+    a.label = a.label or ds.labels[0]
+    a.settings = a.settings or list(ds.settings)
+    bad = [s for s in a.settings if s not in ds.settings]
+    if bad:
+        raise SystemExit(f"{bad} are not settings of {ds.name}: {list(ds.settings)}")
 
     if a.budgets is None:
         if a.budget_every or a.max_budget or a.n_init != N_INIT or a.batch != BATCH:
@@ -554,22 +574,23 @@ def main(argv=None):
         a.settings, a.seeds, a.max_targets = ["Acc"], 1, 5
         a.out = a.out or os.path.join(RESULTS, "smoke")
 
-    from .data import DATA_DIR                                               # noqa: PLC0415
-    out = a.out or os.path.join(RESULTS, a.label.split(":")[-1].lower()
-                                + (f"_{a.tag}" if a.tag else ""))
+    out = a.out or os.path.join(
+        RESULTS, ("" if ds.name == "extrasensory" else f"{ds.name}_")
+        + a.label.split(":")[-1].lower() + (f"_{a.tag}" if a.tag else ""))
     shards = os.path.join(out, "shards")
     os.makedirs(shards, exist_ok=True)
     if a.merge_only:
         return merge(out)
 
-    drop = tuple(a.drop_prefix or ()) + (PS_CONTEXT_PREFIXES if a.no_clock else ())
-    people = load_cohort(a.label, a.data_dir or DATA_DIR, limit=a.limit_people, verbose=True,
-                         drop=drop)
+    drop = tuple(a.drop_prefix or ()) + (ds.clock_prefixes if a.no_clock else ())
+    people = ds.load(a.label, a.data_dir or ds.data_dir, limit=a.limit_people, verbose=True,
+                     drop=drop)
     if drop:
         w = {s: people[next(iter(people))].feats[s].shape[1] for s in a.settings}
         print(f"dropped {drop} -> feature widths {w}")
     seeds = list(range(a.first_seed, a.first_seed + a.seeds))
-    print(f"\ncohort {len(people)} participants | label {a.label} | seeds {seeds} "
+    print(f"\ndataset {ds.name} | eligibility floor {ds.thresholds} (test+/test-/pool+)")
+    print(f"cohort {len(people)} participants | label {a.label} | seeds {seeds} "
           f"| acq {a.acq}\nsettings {a.settings} | seed {a.n_init} + {a.batch}/round "
           f"| budgets {a.budgets}\nout {out}\n")
 
@@ -580,12 +601,13 @@ def main(argv=None):
             continue
         df, q, cl, el = run_setting(people, setting, seeds, a.acq, a.max_targets, a.jobs,
                                     a.budgets, global_pool=not a.no_global_pool,
-                                    log_queries=not a.no_query_log,
+                                    log_queries=not a.no_query_log, thr=ds.thresholds,
                                     )
         if not len(df):
             print(f"[{setting}] no eligible targets, nothing written")
             continue
         df["label"] = a.label
+        df["dataset"] = ds.name           # merge() needs it to know which settings to expect
         tmp = spath + ".tmp"                  # atomic: a killed job never leaves half a shard
         df.to_csv(tmp, index=False)
         os.replace(tmp, spath)
