@@ -60,6 +60,11 @@ MAX_TARGETS=${MAX_TARGETS:-0}
 # NO_CLOCK=1 drops discrete:time_of_day from PS and EF. Always pair it with its own TAG --
 # the feature set differs, so the shards are not interchangeable with a full-feature run.
 NO_CLOCK=${NO_CLOCK:-}
+# NO_GLOBAL=1 runs the PERSONAL arm only. The global arm is what makes a long ladder
+# impossible -- its pool is 141k-249k rows, so labelling it out at 10/round is ~19,000 rounds
+# against the personal pool's ~390 -- so a deep-budget run is personal-only by necessity.
+# It also skips the query log, which only ever logged the global arm.
+NO_GLOBAL=${NO_GLOBAL:-}
 N_INIT=${N_INIT:-}
 BATCH=${BATCH:-}
 MAX_BUDGET=${MAX_BUDGET:-}
@@ -104,7 +109,8 @@ if [ $# -eq 0 ]; then
     echo "settings : ${S[*]}"
     echo "labels   : ${#L[@]} -> ${L[*]}"
     echo "tasks    : ${#L[@]} labels x ${#S[@]} settings = $N"
-    echo "protocol : seed ${N_INIT:-10} + ${BATCH:-10}/round, to ${MAX_BUDGET:-160}${NO_CLOCK:+   NO CLOCK}${TAG:+   tag=$TAG}"
+    echo "protocol : seed ${N_INIT:-10} + ${BATCH:-10}/round, to ${MAX_BUDGET:-160}${NO_CLOCK:+   NO CLOCK}${NO_GLOBAL:+   PERSONAL ONLY}${TAG:+   tag=$TAG}"
+    [ -n "$BUDGETS" ] && echo "budgets  : $BUDGETS"
     echo "out      : $(out_for "${L[0]}")$([ ${#L[@]} -gt 1 ] && echo " ... (one tree per label)")"
     echo
 
@@ -166,6 +172,7 @@ case "$STAGE" in
           ${MAX_BUDGET:+--max_budget "$MAX_BUDGET"} \
           ${BUDGET_EVERY:+--budget_every "$BUDGET_EVERY"} \
           ${NO_CLOCK:+--no_clock} \
+          ${NO_GLOBAL:+--no_global_pool} \
           ${TAG:+--tag "$TAG"} \
           --jobs "${SLURM_CPUS_PER_TASK:-$CPUS}" \
           --out "$OUT" \

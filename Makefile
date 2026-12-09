@@ -274,11 +274,16 @@ PP_MAXB     ?=
 # original (seed 10, batches of 10, to 160); submit_incremental overrides it with incr.
 PP_TAG      ?= batch10
 PP_NOCLOCK  ?=
+# Explicit scoring ladder. Setting it makes experiment.py skip the derived ladder, so it is
+# the way to score points past 160 without a 2-row-at-a-time protocol.
+PP_BUDGETS  ?=
+# 1 = personal arm only (no global pool, no query log)
+PP_PERSONAL ?=
 PP_ENV       = AL_PYTHON=$(PY) SETTINGS="$(PP_SETTINGS)" LABELS="$(PP_LABELS)" \
 	           SEEDS=$(PP_SEEDS) \
 	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM) \
 	           N_INIT=$(PP_NINIT) BATCH=$(PP_BATCH) MAX_BUDGET=$(PP_MAXB) TAG=$(PP_TAG) \
-	           NO_CLOCK=$(PP_NOCLOCK)
+	           NO_CLOCK=$(PP_NOCLOCK) NO_GLOBAL=$(PP_PERSONAL) BUDGETS="$(PP_BUDGETS)"
 
 submit_pooled:
 	@test -n "$$ES_DATA_DIR" || echo 'WARNING: ES_DATA_DIR is unset -- the job will not find the CSVs'
