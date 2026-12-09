@@ -211,6 +211,14 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
         if verbose:
             print(f"  [{i:2d}/{len(files)}] {uuid_of(f)[:8]} "
                   f"{'skipped (no label column)' if p is None else f'{len(p.y):6d} labelled rows'}")
+    if not people:
+        # never cache this: an empty cohort used to be written to disk and then reloaded on
+        # every later run, so one bad ES_DATA_DIR poisoned the label until the file was found
+        # and deleted by hand
+        raise SystemExit(
+            f"no participant carries {label!r} in {os.path.abspath(data_dir)} "
+            f"({len(files)} files read)\ncheck the label spelling and that ES_DATA_DIR points "
+            f"at the ExtraSensory CSVs, not a copy without the label columns")
     if cache and not limit:
         os.makedirs(CACHE_DIR, exist_ok=True)
         joblib.dump(people, cpath, compress=3)
@@ -250,6 +258,9 @@ def eligibility(people, setting):
             pool_pos=ppos, pool_neg=pneg, test_pos=tpos, test_neg=tneg,
             usable_as_source=n_valid > 0 and ppos > 0,
             eligible_target=not why, reason="; ".join(why) or "eligible"))
+    if not rows:
+        raise SystemExit(f"eligibility({setting!r}): the cohort is empty -- load_cohort returned "
+                         f"no participants, so there is nothing to score")
     return pd.DataFrame(rows).sort_values("uuid").reset_index(drop=True)
 
 

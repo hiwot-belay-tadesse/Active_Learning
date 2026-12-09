@@ -19,6 +19,7 @@ Acquisitions come from scikit-activeml (``skactiveml.pool``), as in main.py -- R
 CoreSet and UncertaintySampling(margin_sampling).
 """
 import argparse
+import gzip
 import os
 import time
 import warnings
@@ -412,6 +413,26 @@ def run_setting(people, setting, seeds, acqs, max_targets=0, n_jobs=1, budgets=B
 
 
 # --------------------------------------------------------------------------- CLI
+def _read_queries(path):
+    """Read a query shard, tolerating one that is plain CSV under a .csv.gz name.
+
+    Shards written between the gzip change and this fix are uncompressed, because the
+    atomic write went to `<name>.csv.gz.tmp` and pandas infers compression from the
+    extension. They are perfectly good CSVs, just mislabelled, so read them as such and
+    rewrite them compressed in place rather than making the user re-run the setting.
+    """
+    try:
+        return pd.read_csv(path)
+    except (gzip.BadGzipFile, OSError) as e:
+        if not path.endswith(".gz"):
+            raise
+        df = pd.read_csv(path, compression=None)
+        print(f"  {os.path.basename(path)}: plain CSV under a .gz name ({e}); recompressing")
+        df.to_csv(path + ".tmp", index=False, compression="gzip")
+        os.replace(path + ".tmp", path)
+        return df
+
+
 def merge(out):
     """Concatenate the per-setting shards. Safe to run with settings still missing."""
     import glob                                                              # noqa: PLC0415
@@ -439,7 +460,7 @@ def merge(out):
         sub.to_csv(os.path.join(d, "scores_long.csv"), index=False)
         print(f"  {pool}/: {len(sub)} rows")
     if qfiles:
-        q = pd.concat([pd.read_csv(f) for f in qfiles], ignore_index=True)
+        q = pd.concat([_read_queries(f) for f in qfiles], ignore_index=True)
         # ONE copy, gzipped. The log is the largest artefact by an order of magnitude (650 MB
         # plain for a 7-setting label) and it is mostly repeated uuids, so gzip takes ~10x off.
         # It used to be written again under global/ as well; nothing ever read that copy --
@@ -571,7 +592,11 @@ def main(argv=None):
         el.to_csv(os.path.join(shards, f"participants_{setting}.csv"), index=False)
         if len(q):
             qp = os.path.join(shards, f"queries_{setting}.csv.gz")
-            q.to_csv(qp + ".tmp", index=False)
+            # compression is passed EXPLICITLY. pandas infers it from the extension, and the
+            # extension of the atomic temp path is `.tmp`, so inference writes plain CSV and
+            # the rename leaves it under a .gz name -- which `pd.read_csv` then refuses with
+            # `BadGzipFile: Not a gzipped file`. `_read_queries` below repairs those.
+            q.to_csv(qp + ".tmp", index=False, compression="gzip")
             os.replace(qp + ".tmp", qp)
         if len(cl):
             cp = os.path.join(shards, f"ceilings_{setting}.csv")
