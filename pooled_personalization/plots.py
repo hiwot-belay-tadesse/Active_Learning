@@ -198,13 +198,19 @@ def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id",
         min_budget=None):
     """One grid per (sensor setting, pool) present in the results."""
     long = pd.read_csv(os.path.join(out, "scores_long.csv"))
+    # which corpus this tree came from. Shards carry it; a tree written before the column
+    # existed is ExtraSensory, which was then the only one. It decides BOTH the setting order
+    # (ArWISE has Att and Clock, which are not in ExtraSensory's SETTINGS and would otherwise
+    # be silently dropped from the loop) and whose participant ids the P-numbers come from.
+    from .data import dataset                                            # noqa: PLC0415
+    ds = dataset(long.dataset.dropna().iloc[0]
+                 if "dataset" in long and long.dataset.notna().any() else "extrasensory")
     # Numbered from the WHOLE DATASET, not from this label's cohort. Numbering per label made
     # P36 a different person in lying_down (58 participants), computer_work (45) and sleeping
     # (53) -- consistent inside one figure, but silently wrong for any cross-label statement.
     # Falls back to the label's own uuids only if the raw files are unreachable, and says so.
     try:
-        from .data import participant_files, uuid_of                     # noqa: PLC0415
-        pool_ids = [uuid_of(f) for f in participant_files()]
+        pool_ids = ds.list_ids()
     except Exception as exc:                                  # noqa: BLE001
         el_path = os.path.join(out, "participants.csv")
         pool_ids = (pd.read_csv(el_path).uuid.unique() if os.path.exists(el_path)
@@ -217,7 +223,7 @@ def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id",
     cpath = os.path.join(out, "ceilings.csv")
     ceil = pd.read_csv(cpath) if os.path.exists(cpath) else None
     made = []
-    for st in [s for s in SETTINGS if s in set(long.setting)]:
+    for st in [s for s in ds.settings if s in set(long.setting)]:
         for pool in pools:
             # each model's figures live in its own subfolder, beside its scores and ceiling
             fdir = figures or os.path.join(out, pool, "figures")

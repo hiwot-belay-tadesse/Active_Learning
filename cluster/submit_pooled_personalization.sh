@@ -42,9 +42,20 @@ DATASET=${DATASET:-extrasensory}
 
 if [ "$DATASET" = "arwise" ]; then
     SETTINGS=${SETTINGS:-"Acc Gyro Att Loc Clock EF"}
+    # MAPPING=1 folds the raw self-reported strings into the 12 published categories (the
+    # generator repo's data/activity_mapping.csv). The released CSVs hold raw strings, so
+    # without it Walk, Run, Soccer, Bike and Exercise are five separate labels. It roughly
+    # doubles the eligible (label, target) pairs: 17 -> 23 at the 10/10/10 floor.
+    # UNMAPPED decides the 7 strings the file does not cover: keep | drop | other.
+    MAPPING=${MAPPING:-}
+    UNMAPPED=${UNMAPPED:-keep}
     # labels present in >= 5 of the 9 participants; screen with
-    #   $AL_PYTHON -m pooled_personalization.arwise
-    LABELS=${LABELS:-${LABEL:-"label:Work label:Relax label:Eat label:Walk label:Socialize label:Drive"}}
+    #   $AL_PYTHON -m pooled_personalization.arwise [--label_mapping]
+    if [ -n "$MAPPING" ]; then
+        LABELS=${LABELS:-${LABEL:-"label:Work label:Relax label:Eat label:Exercise"}}
+    else
+        LABELS=${LABELS:-${LABEL:-"label:Work label:Relax label:Eat label:Walk label:Socialize label:Drive"}}
+    fi
     # the pools are an order of magnitude smaller than ExtraSensory's, so the ladder starts
     # finer and 160 is already most of a participant's pool rather than 4% of it
     N_INIT=${N_INIT:-5}
@@ -135,7 +146,7 @@ if [ $# -eq 0 ]; then
     read -r -a L <<< "$LABELS"
     N=$(( ${#S[@]} * ${#L[@]} ))
 
-    echo "dataset  : $DATASET"
+    echo "dataset  : $DATASET${MAPPING:+   12-category mapping, unmapped=$UNMAPPED}"
     echo "settings : ${S[*]}"
     echo "labels   : ${#L[@]} -> ${L[*]}"
     echo "tasks    : ${#L[@]} labels x ${#S[@]} settings = $N"
@@ -172,8 +183,11 @@ STAGE=$1
 # the task oversubscribes its own allocation
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
-# The ExtraSensory CSVs are not in the repo; point this at them on the cluster.
+# The corpora are not in the repo; point these at them on the cluster. Each loader falls back
+# to ../../Banaware_AL-2/DATA/<corpus> next to the repo, which is a laptop layout.
 # export ES_DATA_DIR=/n/holylabs/.../ExtraSensory
+# ARWISE_DATA_DIR is the COHORT directory holding the CSVs (c08/), not the ArWISE/ parent:
+# export ARWISE_DATA_DIR=/n/holylabs/.../ArWISE/c08
 # Unset writes the parsed-cohort cache under the repo; set it to move it onto scratch.
 # export PP_CACHE_DIR=/n/holyscratch01/.../pp_cache
 
@@ -203,6 +217,7 @@ case "$STAGE" in
           ${MAX_BUDGET:+--max_budget "$MAX_BUDGET"} \
           ${BUDGET_EVERY:+--budget_every "$BUDGET_EVERY"} \
           ${NO_CLOCK:+--no_clock} \
+          ${MAPPING:+--label_mapping --unmapped "$UNMAPPED"} \
           ${NO_GLOBAL:+--no_global_pool} \
           ${TAG:+--tag "$TAG"} \
           --jobs "${SLURM_CPUS_PER_TASK:-$CPUS}" \

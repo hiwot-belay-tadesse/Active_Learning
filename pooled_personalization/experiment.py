@@ -541,6 +541,15 @@ def main(argv=None):
     ap.add_argument("--tag", default=None,
                     help="suffix the results folder, so a protocol variant cannot overwrite "
                          "an existing run")
+    ap.add_argument("--label_mapping", nargs="?", const="DEFAULT", default=None,
+                    help="arwise only: fold the raw self-reported strings into the 12 "
+                         "published categories. Bare flag uses the bundled copy of the "
+                         "generator repo's data/activity_mapping.csv; a path uses that file")
+    ap.add_argument("--unmapped", default="keep", choices=["keep", "drop", "other"],
+                    help="arwise only: what to do with a string the mapping does not cover "
+                         "(Sit, Stand, Phone_Call, Talk, Phone, Radio, Waiting -- 7%% of c08's "
+                         "labels). keep passes it through as its own category, which is what "
+                         "the generator repo's replace() does; drop makes it unlabelled")
     ap.add_argument("--data_dir", default=None)
     ap.add_argument("--limit_people", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=1)
@@ -583,8 +592,16 @@ def main(argv=None):
         return merge(out)
 
     drop = tuple(a.drop_prefix or ()) + (ds.clock_prefixes if a.no_clock else ())
+    extra = {}
+    if a.label_mapping:
+        if ds.name != "arwise":
+            raise SystemExit(f"--label_mapping is an arwise option; {ds.name} has none")
+        from . import arwise as _aw                                      # noqa: PLC0415
+        extra = dict(mapping=(_aw.MAPPING_FILE if a.label_mapping == "DEFAULT"
+                              else a.label_mapping), unmapped=a.unmapped)
+        print(f"label mapping {os.path.basename(extra['mapping'])} | unmapped={a.unmapped}")
     people = ds.load(a.label, a.data_dir or ds.data_dir, limit=a.limit_people, verbose=True,
-                     drop=drop)
+                     drop=drop, **extra)
     if drop:
         w = {s: people[next(iter(people))].feats[s].shape[1] for s in a.settings}
         print(f"dropped {drop} -> feature widths {w}")

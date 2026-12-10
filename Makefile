@@ -260,6 +260,10 @@ dry_personal:
 # extrasensory (default) | arwise. Leave PP_SETTINGS/PP_LABELS empty to take that dataset's
 # own defaults; see cluster/submit_pooled_personalization.sh.
 PP_DATASET  ?= extrasensory
+# arwise only: 1 folds the raw strings into the 12 published categories; keep|drop|other
+# decides the 7 strings that mapping does not cover
+PP_MAPPING  ?=
+PP_UNMAPPED ?= keep
 PP_SETTINGS ?= Acc Gyro WAcc Loc Aud PS EF
 # the six target labels: workplace, home, meeting, sleeping, lying down, computer work
 PP_LABELS   ?= label:LOC_main_workplace label:LOC_home label:IN_A_MEETING label:SLEEPING label:LYING_DOWN label:COMPUTER_WORK
@@ -287,7 +291,8 @@ PP_ENV       = AL_PYTHON=$(PY) DATASET=$(PP_DATASET) \
 	           SEEDS=$(PP_SEEDS) \
 	           ACQ="$(PP_ACQ)" CPUS=$(PP_CPUS) TIME=$(PP_TIME) MEM=$(PP_MEM) \
 	           N_INIT=$(PP_NINIT) BATCH=$(PP_BATCH) MAX_BUDGET=$(PP_MAXB) TAG=$(PP_TAG) \
-	           NO_CLOCK=$(PP_NOCLOCK) NO_GLOBAL=$(PP_PERSONAL) BUDGETS="$(PP_BUDGETS)"
+	           NO_CLOCK=$(PP_NOCLOCK) NO_GLOBAL=$(PP_PERSONAL) BUDGETS="$(PP_BUDGETS)" \
+	           MAPPING=$(PP_MAPPING) UNMAPPED=$(PP_UNMAPPED)
 
 # ArWISE: the same protocol on the burst-level cohort. PP_SETTINGS/PP_LABELS are blanked so the
 # submit script supplies ArWISE's own, which are not ExtraSensory's. The resources are set here
@@ -296,6 +301,14 @@ PP_ENV       = AL_PYTHON=$(PY) DATASET=$(PP_DATASET) \
 # bursts against ExtraSensory's 60 files and ~340 MB of features: minutes, not hours.
 PP_ARWISE = PP_DATASET=arwise PP_SETTINGS= PP_LABELS= PP_TAG=burst \
             PP_CPUS=4 PP_TIME=0-06:00 PP_MEM=8000
+
+# the same on the 12 published categories. Its own tag, since the labels mean different
+# things: mapped "Exercise" is Walk+Run+Soccer+Bike+Golf+Exercise, not raw "Exercise".
+submit_arwise_mapped:
+	$(MAKE) submit_pooled $(PP_ARWISE) PP_MAPPING=1 PP_TAG=mapped
+
+dry_arwise_mapped:
+	@$(MAKE) dry_pooled $(PP_ARWISE) PP_MAPPING=1 PP_TAG=mapped
 
 submit_arwise:
 	$(MAKE) submit_pooled $(PP_ARWISE)

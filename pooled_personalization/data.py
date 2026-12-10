@@ -320,6 +320,7 @@ class Dataset:
     load: callable
     thresholds: tuple                   # (min_test_pos, min_test_neg, min_pool_pos)
     clock_prefixes: tuple               # what --no_clock strips
+    list_ids: callable = None           # data_dir -> every participant id in the corpus
 
 
 def dataset(name="extrasensory"):
@@ -327,11 +328,14 @@ def dataset(name="extrasensory"):
     name = name.lower()
     if name in ("extrasensory", "es"):
         return Dataset("extrasensory", SETTINGS, tuple(LABELS), DATA_DIR, load_cohort,
-                       (MIN_TEST_POS, MIN_TEST_NEG, MIN_POOL_POS), PS_CONTEXT_PREFIXES)
+                       (MIN_TEST_POS, MIN_TEST_NEG, MIN_POOL_POS), PS_CONTEXT_PREFIXES,
+                       lambda d=None: [uuid_of(f) for f in participant_files(d or DATA_DIR)])
     if name == "arwise":
         from . import arwise                                              # noqa: PLC0415
         return Dataset("arwise", arwise.SETTINGS, tuple(arwise.LABELS), arwise.DATA_DIR,
                        arwise.load_cohort,
                        (arwise.MIN_TEST_POS, arwise.MIN_TEST_NEG, arwise.MIN_POOL_POS),
-                       arwise.CLOCK_PREFIXES)
+                       arwise.CLOCK_PREFIXES,
+                       lambda d=None: [arwise.pid_of(f)
+                                       for f in arwise.participant_files(d or arwise.DATA_DIR)])
     raise SystemExit(f"unknown dataset {name!r} (extrasensory | arwise)")

@@ -91,6 +91,21 @@ MIN_TEST_POS = MIN_TEST_NEG = MIN_POOL_POS = 10
 
 LABELS = ["label:Work"]        # the raw string as the files spell it; see label_vocabulary()
 
+# The published 12-category mapping, copied verbatim from the generator repo
+# (WSU-CASAS/ArWISE, data/activity_mapping.csv, 167 rows). The released CSVs hold the RAW
+# self-reported strings -- the Dryad page's claim that activity_label is "one of 12 possible
+# string values" describes the mapped form, and nothing in the generator applies it. The file
+# exists because participants typed free text across cohorts and languages: it carries
+# Comida->Eat, Trabajo->Work, Mandados->Errands, annotation artefacts like Shower_start and
+# Shower_end -> Hygiene, and casing variants.
+#
+# Seven c08 strings are ABSENT from it -- Sit, Stand, Phone_Call, Talk, Phone, Radio, Waiting,
+# 171 bursts, 7% of the labels, Sit and Stand being p006's alone. The repo's own
+# map_and_filter_data uses df.replace(mapping), which passes an unmatched string through
+# unchanged; `unmapped` makes that choice explicit instead of inheriting it.
+MAPPING_FILE = os.path.join(HERE, "data", "activity_mapping.csv")
+UNMAPPED = ("keep", "drop", "other")
+
 
 def participant_files(data_dir=DATA_DIR):
     files = sorted(glob.glob(os.path.join(data_dir, "*.csv")))
@@ -146,28 +161,64 @@ def split_by_day(day, pool_frac=POOL_FRAC):
     return pool, np.zeros(len(day), bool), ~pool
 
 
-def label_vocabulary(data_dir=DATA_DIR):
-    """{raw label string: cohort-wide burst count}, commonest first. -> Series
+def label_vocabulary(data_dir=DATA_DIR, mapping=None, unmapped="keep"):
+    """{label string: cohort-wide burst count}, commonest first. -> Series
 
     The Dryad page says `activity_label` is "one of 12 possible string values". It is not: the
     released files hold the RAW self-reported strings and the 12-category mapping lives in the
     repo's optional data/activity_mapping.csv, which the generator never applies. c08 carries
     60 distinct strings.
     """
-    c = {}
+    mp, c = load_mapping(mapping), {}
     for f in participant_files(data_dir):
         d = to_bursts(pd.read_csv(f, low_memory=False))
-        for k, v in d[LABEL_COL].value_counts().items():
+        col = d[LABEL_COL] if mp is None else apply_mapping(d[LABEL_COL], mp, unmapped)[0]
+        for k, v in col.value_counts().items():
             c[k] = c.get(k, 0) + int(v)
     return pd.Series(c).sort_values(ascending=False)
 
 
-def load_person(path, label, columns=None, drop=(), gps_sentinel_nan=False):
+def load_mapping(path=None):
+    """{raw string: one of the 12 categories}. -> dict, or None when `path` is falsy."""
+    if not path:
+        return None
+    m = pd.read_csv(path)
+    miss = {"original", "mapped"} - set(m.columns)
+    if miss:
+        raise SystemExit(f"{path}: missing column(s) {sorted(miss)}; expected original,mapped")
+    return m.set_index("original")["mapped"].to_dict()
+
+
+def apply_mapping(labels, mapping, unmapped="keep"):
+    """Fold raw strings into the 12 categories. -> Series aligned with `labels`.
+
+    `unmapped` decides the seven c08 strings the published file does not cover:
+      keep   pass the raw string through, which is what the repo's own replace() does; they
+             then compete as extra pseudo-categories
+      drop   NaN them, so they leave the labelled set entirely and become unobserved rather
+             than negatives of some other class
+      other  fold them into "Other", which is one of the 12 but is NOT what the file does
+    """
+    out = labels.map(lambda v: mapping.get(v, None) if pd.notna(v) else None)
+    missing = labels.notna() & out.isna()
+    if unmapped == "keep":
+        out = out.where(~missing, labels)
+    elif unmapped == "other":
+        out = out.where(~missing, "Other")
+    elif unmapped != "drop":                   # "drop" leaves them as NaN == unlabelled
+        raise SystemExit(f"--unmapped must be one of {UNMAPPED}, not {unmapped!r}")
+    return out, int(missing.sum())
+
+
+def load_person(path, label, columns=None, drop=(), gps_sentinel_nan=False,
+                mapping=None, unmapped="keep"):
     """Read one participant's CSV -> Person over BURSTS, or None if it never carries `label`."""
     d = pd.read_csv(path, low_memory=False)
     n_file = len(d)
     d = to_bursts(d)
     n_burst = len(d)
+    if mapping is not None:
+        d[LABEL_COL], _ = apply_mapping(d[LABEL_COL], mapping, unmapped)
     keep = d[LABEL_COL].notna().to_numpy()     # unlabelled is unobserved, never a negative
     if keep.sum() == 0 or not (d.loc[keep, LABEL_COL] == label).any():
         return None
@@ -191,11 +242,17 @@ def load_person(path, label, columns=None, drop=(), gps_sentinel_nan=False):
 
 
 def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose=True,
-                drop=(), gps_sentinel_nan=False):
-    """{pid: Person} over bursts for every participant carrying `label`, memoised to disk."""
+                drop=(), gps_sentinel_nan=False, mapping=None, unmapped="keep"):
+    """{pid: Person} over bursts for every participant carrying `label`, memoised to disk.
+
+    `mapping` is a path to an original,mapped CSV (MAPPING_FILE is the published one) or None
+    for the raw strings as released.
+    """
     label = label.split(":")[-1]              # accept "label:Work" or "Work"
+    mp = load_mapping(mapping)
     key = (os.path.abspath(data_dir) + "|" + "|".join(sorted(drop))
-           + ("|gpsnan" if gps_sentinel_nan else "") + "|burst")
+           + ("|gpsnan" if gps_sentinel_nan else "") + "|burst"
+           + (f"|map={os.path.basename(mapping)}:{unmapped}" if mp else ""))
     tag = f"arwise_{label}__{zlib.crc32(key.encode()):08x}"
     cpath = os.path.join(CACHE_DIR, f"cohort_{tag}.joblib")
     if cache and not limit and os.path.exists(cpath):
@@ -208,7 +265,7 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
     cols = list(pd.read_csv(files[0], nrows=0).columns)
     people = {}
     for i, f in enumerate(files, 1):
-        p = load_person(f, label, cols, drop, gps_sentinel_nan)
+        p = load_person(f, label, cols, drop, gps_sentinel_nan, mp, unmapped)
         if p is not None:
             people[p.uuid] = p
         if verbose:
@@ -217,7 +274,7 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
                 f"from {p.n_rows_file:6d} rows")
             print(f"  [{i:2d}/{len(files)}] {pid_of(f):10s} {n}")
     if not people:
-        vocab = label_vocabulary(data_dir)
+        vocab = label_vocabulary(data_dir, mapping, unmapped)
         raise SystemExit(
             f"no participant carries {label!r} in {os.path.abspath(data_dir)}\n"
             f"the labels present are (commonest first):\n{vocab.head(20).to_string()}")
@@ -234,12 +291,17 @@ if __name__ == "__main__":                     # python -m pooled_personalizatio
     ap = argparse.ArgumentParser(description="screen the ArWISE label vocabulary")
     ap.add_argument("--data_dir", default=DATA_DIR)
     ap.add_argument("--min_people", type=int, default=5)
+    ap.add_argument("--label_mapping", nargs="?", const=MAPPING_FILE, default=None,
+                    help="fold the raw strings into the 12 published categories; bare flag "
+                         "uses the bundled data/activity_mapping.csv")
+    ap.add_argument("--unmapped", default="keep", choices=list(UNMAPPED))
     a = ap.parse_args()
     files = participant_files(a.data_dir)
-    per = {}
+    mp, per = load_mapping(a.label_mapping), {}
     for f in files:
         d = to_bursts(pd.read_csv(f, low_memory=False))
-        per[pid_of(f)] = d[LABEL_COL].value_counts()
+        col = d[LABEL_COL] if mp is None else apply_mapping(d[LABEL_COL], mp, a.unmapped)[0]
+        per[pid_of(f)] = col.value_counts()
     M = pd.DataFrame(per).fillna(0).astype(int)
     T = pd.DataFrame({"bursts": M.sum(axis=1), "people": (M > 0).sum(axis=1),
                       "min_per_person": M[M > 0].min(axis=1)})
