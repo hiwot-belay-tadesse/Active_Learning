@@ -27,6 +27,7 @@ import pandas as pd                                                     # noqa: 
 from scipy.stats import spearmanr                                       # noqa: E402
 
 from .data import SETTINGS, canonical_ids                              # noqa: E402
+from .model import METRICS                                             # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIGURES = os.environ.get("PP_FIGURES_DIR") or os.path.join(HERE, "figures")
@@ -41,6 +42,12 @@ CEIL_COL, CEIL_LS = "grey", "--"
 POOL_TITLE = {"personal": "personal pool - the target's own rows only",
               "global": "global pool - any participant's rows may be bought"}
 GREY = "#6b6b6b"
+# what each metric is called on the y axis, and what its no-skill line means. AUPRC's baseline
+# is the target's own positive prevalence, not 0.5, so its line moves from panel to panel.
+METRIC_LABEL = {"bal_acc": "test balanced accuracy", "auroc": "test AUROC",
+                "auprc": "test AUPRC (average precision)"}
+METRIC_CHANCE = {"bal_acc": "chance (0.5)", "auroc": "chance (0.5)",
+                 "auprc": "chance = positive prevalence"}
 
 
 def _grid(n, ncol=8, w=2.45, h=2.0):
@@ -69,7 +76,7 @@ def _spread(g, how):
 
 
 def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, how="sd",
-           by=None, xmin=None):
+           by=None, xmin=None, metric="bal_acc", chance=0.5):
     """One participant's panel: three acquisition curves, a spread band, grey dashed ceiling.
 
     `by` names what the band is computed over, purely so the caller cannot silently pass
@@ -83,15 +90,19 @@ def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, 
         q = sub[sub.acquisition == a]
         if q.empty:
             continue
-        m, half = _spread(q.groupby("budget")["bal_acc"], how)
+        m, half = _spread(q.groupby("budget")[metric], how)
         ax.plot(m.index, m.to_numpy(), color=COL[a], lw=1.8 if bold else 1.2,
                 marker="o" if bold else None, ms=3, label=LABEL.get(a, a) if bold else None,
                 zorder=4)
         if band:
             ax.fill_between(m.index, m - half, m + half, color=COL[a], alpha=0.18, lw=0,
                             zorder=2)
-    ax.axhline(0.5, color="mediumblue", lw=1.0, ls=":", zorder=1,
-               label="chance (0.5)" if bold else None)
+    # 0.5 for balanced accuracy and AUROC; this panel's positive prevalence for AUPRC, which
+    # is why it is passed in rather than hardcoded. A panel whose prevalence is unknown gets no
+    # line, rather than a wrong one at 0.5.
+    if chance is not None and np.isfinite(chance):
+        ax.axhline(chance, color="mediumblue", lw=1.0, ls=":", zorder=1,
+                   label=METRIC_CHANCE.get(metric, "chance") if bold else None)
     ax.set_xlim(left=xmin)
     ax.set_title(title, fontsize=9, fontweight="bold" if bold else "normal", pad=12)
     if sub_txt:
@@ -103,7 +114,8 @@ def _panel(ax, sub, ceiling, title, sub_txt, bold=False, acqs=ORDER, band=True, 
 
 
 def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, how="sd",
-                ids=None, sort="id", min_budget=None):
+                ids=None, sort="id", min_budget=None, metric="bal_acc",
+                drop_truncated=False):
     """One panel per target participant, for ONE pool of one sensor setting.
 
     `sort="id"` lays the panels out in participant order, so the same cell holds the same person
@@ -117,6 +129,20 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     d = long[(long.setting == setting) & (long.pool == pool)]
     if d.empty:
         return None
+    # a tree built with --resume mixes shards: a setting re-run after the metric was added
+    # carries it, one skipped as already-on-disk does not, and concat fills that with NaN.
+    # So presence of the COLUMN is not presence of the metric -- test the values.
+    if metric not in d.columns or not d[metric].notna().any():
+        print(f"  {setting}/{pool}: no {metric!r} values -- that shard predates it; skipped")
+        return None
+    if drop_truncated and "truncated" in d.columns:
+        n0 = d.budget.nunique()
+        d = d[~d.truncated.astype(bool)]
+        if d.budget.nunique() < n0:
+            print(f"  {setting}/{pool}: kept {d.budget.nunique()} of {n0} budgets "
+                  f"(the rest carried a previous score forward)")
+    if d.empty:                 # drop_truncated can empty it
+        return None
     # k=0 is not a measurement: with no labels there is no model, and the protocol records
     # chance. Plotting it pins every curve to an identical artificial 0.5 and compresses the
     # range the real points live in. The first real budget is the seed set.
@@ -128,10 +154,19 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     ids = ids if ids is not None else canonical_ids(long.target.unique())
     kmax = int(d.budget.max())
     acqs = [a for a in acqs if a in set(d.acquisition)]
-    cl = (ceil[(ceil.setting == setting) & (ceil.pool == pool)].set_index("target")["bal_acc"]
+    cl = (ceil[(ceil.setting == setting) & (ceil.pool == pool)].set_index("target")[metric]
           if ceil is not None and len(ceil) else pd.Series(dtype=float))
 
-    at_k = d[d.budget == kmax].groupby("target")["bal_acc"].max()
+    # AUPRC's no-skill level is the share of the test set that is positive, per participant.
+    # n_test_pos/n_test are constant within a target, so `first` is exact, not a sample.
+    if metric == "auprc" and {"n_test_pos", "n_test"} <= set(d.columns):
+        f = d.groupby("target")[["n_test_pos", "n_test"]].first()
+        prev = f.n_test_pos / f.n_test.replace(0, np.nan)
+    else:
+        prev = pd.Series(dtype=float)
+    chance_of = (lambda t: float(prev.get(t, np.nan))) if metric == "auprc" else (lambda t: 0.5)
+
+    at_k = d[d.budget == kmax].groupby("target")[metric].max()
     if sort == "score":
         targets = list(at_k.sort_values(ascending=False).index)
     else:
@@ -144,22 +179,23 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     # average WITHIN a target first, then across targets: the band on the MEAN panel is the
     # between-participant spread, not the seed spread, and the two are not the same quantity.
     # (Passing the already-averaged frame straight in is what gave this panel a zero band.)
-    per_target = (d.groupby(["acquisition", "budget", "target"])["bal_acc"].mean()
+    per_target = (d.groupby(["acquisition", "budget", "target"])[metric].mean()
                    .reset_index())
     _panel(axes[0], per_target, float(cl.mean()) if len(cl) else np.nan,
            f"MEAN (n={len(targets)})",
            f"{cl.mean():.2f}" if len(cl) else None, bold=True, acqs=acqs, how=how,
-           by="targets", xmin=kmin)
+           by="targets", xmin=kmin, metric=metric,
+           chance=float(prev.mean()) if metric == "auprc" else 0.5)
     handles, labels = axes[0].get_legend_handles_labels()
 
     for ax, t in zip(axes[1:], targets):
         c = cl.get(t, np.nan)
         _panel(ax, d[d.target == t], c, ids.get(t, t[:8]),
                f"{c:.2f}" if np.isfinite(c) else None, acqs=acqs, how=how, by="seeds",
-               xmin=kmin)
+               xmin=kmin, metric=metric, chance=chance_of(t))
     for i, ax in enumerate(axes[:len(targets) + 1]):
         if i % ncol == 0:
-            ax.set_ylabel("test balanced accuracy", fontsize=8)
+            ax.set_ylabel(METRIC_LABEL.get(metric, metric), fontsize=8)
         if i >= len(targets) + 1 - ncol:
             ax.set_xlabel("labels bought", fontsize=8)
 
@@ -174,12 +210,16 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     # and 5 for Acc, so a fractional offset that clears the legend on one overlaps it on the
     # other. Title, subtitle and legend each get a fixed band.
     H = fig.get_figheight()
-    fig.text(0.012, 1 - 0.28 / H, f"{setting} — {POOL_TITLE[pool]}{extra}",
+    mname = {"bal_acc": "balanced accuracy", "auroc": "AUROC", "auprc": "AUPRC"}.get(
+        metric, metric)
+    fig.text(0.012, 1 - 0.28 / H, f"{setting} ({mname}) — {POOL_TITLE[pool]}{extra}",
              fontsize=12, fontweight="bold", ha="left", va="center")
     fig.text(0.012, 1 - 0.55 / H,
              f"panels in participant order; x starts at the seed set (k={kmin}); "
              f"grey dashed = 100% of that pool's labels; "
              f"band = ±1 {word} across seeds (MEAN panel: across participants)"
+             + ("; dotted = that participant's positive prevalence"
+                if metric == "auprc" else "")
              if sort == "id" else
              f"panels sorted by best score at k={kmax}; grey dashed = 100% of that pool's "
              f"labels; band = ±1 {word} across seeds (MEAN panel: across participants)",
@@ -187,16 +227,22 @@ def person_grid(long, setting, pool, ceil=None, path=None, ncol=8, acqs=ORDER, h
     fig.legend(handles, labels, fontsize=10, loc="upper center", ncol=len(labels),
                frameon=False, bbox_to_anchor=(0.5, 1 - 0.80 / H))
     fig.tight_layout(rect=(0, 0, 1, 1 - 1.10 / H))
-    path = path or os.path.join(FIGURES, f"person_{setting}_{pool}_{how}.png")
+    path = path or os.path.join(FIGURES,
+                                f"person_{setting}_{pool}_{metric}_{how}.png")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fig.savefig(path, dpi=160, facecolor="white", bbox_inches="tight")
     plt.close(fig)
     return path
 
 
-def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id",
-        min_budget=None):
-    """One grid per (sensor setting, pool) present in the results."""
+def run(out, figures=None, pools=("personal", "global"), bands=("sd", "se"), sort="id",
+        min_budget=None, metrics=METRICS, drop_truncated=False):
+    """One grid per (sensor setting, pool, metric, band) present in the results.
+
+    The default is the full cross product -- every metric in BOTH bands -- because the two
+    bands answer different questions about the same curve (SD is how much the seeds scatter,
+    SE is how well their mean is pinned down) and the finalize stage runs this with no flags.
+    """
     long = pd.read_csv(os.path.join(out, "scores_long.csv"))
     # which corpus this tree came from. Shards carry it; a tree written before the column
     # existed is ExtraSensory, which was then the only one. It decides BOTH the setting order
@@ -222,16 +268,29 @@ def run(out, figures=None, pools=("personal", "global"), how="sd", sort="id",
         os.path.join(out, "participant_ids.csv"), index=False)
     cpath = os.path.join(out, "ceilings.csv")
     ceil = pd.read_csv(cpath) if os.path.exists(cpath) else None
+    # a tree written before a metric existed carries no column for it; say so once here
+    # rather than once per setting x pool x band further down
+    want = []
+    for m in metrics:
+        if m in long.columns and long[m].notna().any():
+            want.append(m)
+        else:
+            print(f"{os.path.basename(out)}: no {m!r} in scores_long.csv -- "
+                  f"this run predates it; re-run those settings to get it")
     made = []
     for st in [s for s in ds.settings if s in set(long.setting)]:
         for pool in pools:
             # each model's figures live in its own subfolder, beside its scores and ceiling
             fdir = figures or os.path.join(out, pool, "figures")
-            p = person_grid(long, st, pool, ceil, how=how, ids=ids, sort=sort,
-                            min_budget=min_budget,
-                            path=os.path.join(fdir, f"person_{st}_{how}.png"))
-            if p:
-                made.append(p)
+            for metric in want:
+                for how in bands:
+                    p = person_grid(long, st, pool, ceil, how=how, ids=ids, sort=sort,
+                                    min_budget=min_budget, metric=metric,
+                                    drop_truncated=drop_truncated,
+                                    path=os.path.join(
+                                        fdir, f"person_{st}_{metric}_{how}.png"))
+                    if p:
+                        made.append(p)
     return made
 
 
@@ -241,15 +300,28 @@ if __name__ == "__main__":
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out")
     ap.add_argument("--pools", nargs="+", default=["personal", "global"])
-    ap.add_argument("--band", default="sd", choices=["sd", "se"],
-                    help="sd = spread of the replicates (default); se = uncertainty of the mean")
+    ap.add_argument("--bands", nargs="+", default=["sd", "se"], choices=["sd", "se"],
+                    help="sd = spread of the replicates; se = uncertainty of their mean. "
+                         "Both by default, as separate figures -- the filename says which")
     ap.add_argument("--min_budget", type=int, default=None,
                     help="first budget to plot; default is the seed set (k>0), since k=0 is "
                          "chance by definition rather than a measurement")
     ap.add_argument("--sort", default="id", choices=["id", "score"],
                     help="panel order: participant id (default) or best final score")
+    ap.add_argument("--metrics", nargs="+", default=list(METRICS), choices=list(METRICS),
+                    help="all three by default. bal_acc is thresholded at 0.5 and measures the "
+                         "decision the model would make; auroc measures ranking over both "
+                         "classes and is blind to a drifted boundary; auprc measures ranking "
+                         "of the positive class and is the honest one on a rare label. A run "
+                         "from before a metric was recorded does not carry it")
+    ap.add_argument("--drop_truncated", action="store_true",
+                    help="plot only budgets the loop actually stopped at. A ladder whose rungs "
+                         "do not all land on n_init + m*batch carries the previous score "
+                         "forward at the rest, which draws a plateau with a step at each real "
+                         "measurement -- the notches are the data, not noise")
     a = ap.parse_args()
-    for p in run(a.out, pools=a.pools, how=a.band, sort=a.sort, min_budget=a.min_budget):
+    for p in run(a.out, pools=a.pools, bands=a.bands, sort=a.sort, min_budget=a.min_budget,
+                 metrics=a.metrics, drop_truncated=a.drop_truncated):
         print(p)
 
 

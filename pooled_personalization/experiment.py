@@ -30,7 +30,7 @@ from joblib import Parallel, delayed
 
 from .data import (LABELS, PS_CONTEXT_PREFIXES, SETTINGS, dataset, derived_seed, load_cohort,
                    targets_and_sources)
-from .model import CHANCE, fit_score, make_model
+from .model import METRICS, chance_scores, fit_score, make_model
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RESULTS = os.environ.get("PP_RESULTS_DIR") or os.path.join(HERE, "results")
@@ -288,7 +288,8 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
                 n_test_pos=int((yte == 1).sum()), n_test_neg=int((yte == 0).sum()))
     rows = []
     if 0 in budgets:            # no labels at all: no model, so chance by the protocol's rule
-        rows.append({**base, "budget": 0, "bal_acc": CHANCE, "n_train": 0, "one_class": True,
+        rows.append({**base, "budget": 0, **chance_scores(yte),
+                     "n_train": 0, "one_class": True,
                      "truncated": False, "self_share": np.nan, "n_from_target": 0})
 
     keep_log = log_queries and pool_mode == "global"
@@ -299,10 +300,11 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
                              is_self=bool(owner[i] == target), y=int(yp[i]), source="seed"))
     while True:
         k = len(lab)
-        acc, _, one = fit_score(setting, Xp[lab], yp[lab], Xte, yte, seed)
+        sc, _, one = fit_score(setting, Xp[lab], yp[lab], Xte, yte, seed)
         if k in budgets:
             n_self = int(is_self[np.asarray(lab, int)].sum())
-            rows.append({**base, "budget": k, "bal_acc": acc, "n_train": k, "one_class": one,
+            rows.append({**base, "budget": k, **sc,
+                         "n_train": k, "one_class": one,
                          "n_train_pos": int((yp[np.asarray(lab, int)] == 1).sum()),
                          "truncated": k > len(pool),
                          "self_share": n_self / k if k else np.nan, "n_from_target": n_self})
@@ -329,7 +331,7 @@ def run_al(people, target, setting, acq, seed, pool_mode, gpool=None, budgets=BU
     for b in budgets:
         if b not in done:
             rows.append({**base, **{kk: rows[-1][kk] for kk in
-                                    ("bal_acc", "n_train", "one_class", "self_share",
+                                    (*METRICS, "n_train", "one_class", "self_share",
                                      "n_from_target")},
                          "budget": b, "truncated": True})
     return rows, qlog
@@ -358,12 +360,12 @@ def ceilings(people, targets, setting, gpool=None):
         Xte, yte = X[test], y[test]
         own = p.idx(setting, "pool")
         if len(own):
-            acc, _, one = fit_score(setting, X[own], y[own], Xte, yte, 0)
-            rows.append(dict(setting=setting, target=t, pool="personal", bal_acc=acc,
+            sc, _, one = fit_score(setting, X[own], y[own], Xte, yte, 0)
+            rows.append(dict(setting=setting, target=t, pool="personal", **sc,
                              n_train=len(own), one_class=one))
         if gpool is not None:
-            acc, _, one = fit_score(setting, gpool["X"], gpool["y"], Xte, yte, 0)
-            rows.append(dict(setting=setting, target=t, pool="global", bal_acc=acc,
+            sc, _, one = fit_score(setting, gpool["X"], gpool["y"], Xte, yte, 0)
+            rows.append(dict(setting=setting, target=t, pool="global", **sc,
                              n_train=len(gpool["y"]), one_class=one))
     return pd.DataFrame(rows)
 

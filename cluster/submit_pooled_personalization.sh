@@ -188,6 +188,11 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 # export ES_DATA_DIR=/n/holylabs/.../ExtraSensory
 # ARWISE_DATA_DIR is the COHORT directory holding the CSVs (c08/), not the ArWISE/ parent:
 # export ARWISE_DATA_DIR=/n/holylabs/.../ArWISE/c08
+# Several cohorts, comma-separated, load as ONE pooled cohort (ids keep their cohort prefix):
+# export ARWISE_DATA_DIR=/n/holylabs/.../ArWISE/c09,/n/holylabs/.../ArWISE/c10
+# c09 and c10 are the CONTINUOUS regime -- every row a ~60 s window stepped 1 s -- so the
+# reader thins them to non-overlapping windows. That is ~60x fewer rows, but reading them
+# costs real memory: c09.p002 alone is 4.5M rows, so MEM=8000 is not enough. Use MEM>=32000.
 # Unset writes the parsed-cohort cache under the repo; set it to move it onto scratch.
 # export PP_CACHE_DIR=/n/holyscratch01/.../pp_cache
 

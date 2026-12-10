@@ -107,11 +107,27 @@ MAPPING_FILE = os.path.join(HERE, "data", "activity_mapping.csv")
 UNMAPPED = ("keep", "drop", "other")
 
 
+def cohort_dirs(data_dir=DATA_DIR):
+    """-> the list of cohort directories `data_dir` names.
+
+    One directory is the usual case. Several, separated by a comma or os.pathsep, run them as
+    ONE pooled cohort -- which is how c09 and c10 are combined. `pid_of` keeps the cohort in
+    the participant id, so two cohorts that both number from p001 never collide.
+    """
+    parts = [q.strip() for r in str(data_dir).split(",") for q in r.split(os.pathsep)]
+    return [q for q in parts if q]
+
+
 def participant_files(data_dir=DATA_DIR):
-    files = sorted(glob.glob(os.path.join(data_dir, "*.csv")))
+    files = []
+    for d in cohort_dirs(data_dir):
+        hit = sorted(glob.glob(os.path.join(d, "*.csv")))
+        if not hit:
+            raise FileNotFoundError(f"no *.csv under {d!r}; set ARWISE_DATA_DIR")
+        files.extend(hit)
     if not files:
         raise FileNotFoundError(f"no *.csv under {data_dir!r}; set ARWISE_DATA_DIR")
-    return files
+    return sorted(files)
 
 
 def pid_of(path):
@@ -134,14 +150,66 @@ def sensor_columns(columns, setting, drop=()):
             and not any(c.startswith(d) for d in drop)]
 
 
-def to_bursts(d):
-    """Collapse the 1-second-stepped rows of each wake-up to the one built from every reading.
+# ArWISE was not collected the same way twice, and the two regimes need OPPOSITE treatment.
+# The file says which it is, so nothing here is configured by hand.
+#
+#   burst (c08, 2017)       the watch wakes, takes 5 readings a second apart, and the
+#                           generator's 60 s/1 s sliding window emits 5 NESTED rows sharing
+#                           their last reading's timestamp. Spans run 0-4 s. The five rows are
+#                           one event, so they COLLAPSE to the widest.
+#   continuous (c09 2019,   every row is a full ~60 s window stepped 1 s, so stamp_end is
+#              c10 2021)    unique and row t+1 shares 59/60 of its signal with row t. Nothing
+#                           to collapse; the rows must be THINNED to non-overlapping windows,
+#                           or a budget of k buys the same minute k times.
+CONT_MIN_SPAN = 30.0        # seconds. c08 spans are 0-4, c09 is 60.000, c10 is 59.81-59.92
+CONT_UNIQUE_FRAC = 0.95     # share of rows whose stamp_end is its own
 
-    `stamp_end` is the burst key: the rows of a burst share their final reading's timestamp and
-    different bursts never do, so no tolerance or time-window logic is needed. The widest
-    window is the row that saw all of the readings.
+
+def regime(d):
+    """-> "burst" or "continuous", from the timestamps alone."""
+    if not len(d):
+        return "burst"
+    span = (pd.to_datetime(d.stamp_end) - pd.to_datetime(d.stamp_start)).dt.total_seconds()
+    uniq = d.stamp_end.nunique() / len(d)
+    return ("continuous" if float(span.median()) >= CONT_MIN_SPAN and uniq >= CONT_UNIQUE_FRAC
+            else "burst")
+
+
+def _non_overlapping(start, end):
+    """Greedy thinning: keep a row only once the previous KEPT row's window has closed.
+
+    -> boolean mask over rows already sorted by `start`.
+
+    Greedy from the first row, not "every 60th": the recording has gaps (a watch that was off,
+    a day boundary), and a fixed stride would drift across them and start overlapping again.
+    This rule is exact under jitter too, which c10 has -- its windows are 59.81-59.92 s, so an
+    exact 60 s modulus would creep. O(n) with a Python loop over ~1.4M rows is a few seconds
+    per participant, paid once because the cohort is cached.
     """
-    w = (pd.to_datetime(d.stamp_end) - pd.to_datetime(d.stamp_start)).dt.total_seconds()
+    keep = np.zeros(len(start), bool)
+    limit = -np.inf
+    for i in range(len(start)):
+        if start[i] >= limit:
+            keep[i] = True
+            limit = end[i]
+    return keep
+
+
+def to_bursts(d):
+    """One row per QUERY UNIT, whichever regime the file is in.
+
+    The query unit is "one thing a budget can buy". In the burst regime that is one wake-up the
+    participant answered; in the continuous regime it is one independent minute. Making them
+    the same KIND of object is what lets two cohorts be pooled at all -- see `regime`.
+    """
+    t0 = pd.to_datetime(d.stamp_start)
+    if regime(d) == "continuous":
+        d = d.assign(_s=t0).sort_values("_s")
+        s = d._s.astype("int64").to_numpy() / 1e9
+        e = pd.to_datetime(d.stamp_end).astype("int64").to_numpy() / 1e9
+        return (d[_non_overlapping(s, e)].drop(columns="_s")
+                 .sort_values("stamp_start").reset_index(drop=True))
+    w = (pd.to_datetime(d.stamp_end) - t0).dt.total_seconds()
     return (d.assign(_w=w).sort_values("_w")
              .groupby("stamp_end", as_index=False).last()
              .drop(columns="_w")
@@ -215,6 +283,7 @@ def load_person(path, label, columns=None, drop=(), gps_sentinel_nan=False,
     """Read one participant's CSV -> Person over BURSTS, or None if it never carries `label`."""
     d = pd.read_csv(path, low_memory=False)
     n_file = len(d)
+    reg = regime(d)
     d = to_bursts(d)
     n_burst = len(d)
     if mapping is not None:
@@ -228,7 +297,7 @@ def load_person(path, label, columns=None, drop=(), gps_sentinel_nan=False,
     p = Person(uuid=pid_of(path), label=label,
                ts=(t.astype("int64") / 1e9).to_numpy(float),
                y=(d[LABEL_COL] == label).astype(int).to_numpy(),
-               n_unlabeled=int(n_burst - keep.sum()), n_rows_file=n_file)
+               n_unlabeled=int(n_burst - keep.sum()), n_rows_file=n_file, regime=reg)
     for setting in SETTINGS:
         sc = sensor_columns(cols, setting, drop)
         X = d[sc].to_numpy(np.float32)
@@ -250,8 +319,12 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
     """
     label = label.split(":")[-1]              # accept "label:Work" or "Work"
     mp = load_mapping(mapping)
-    key = (os.path.abspath(data_dir) + "|" + "|".join(sorted(drop))
-           + ("|gpsnan" if gps_sentinel_nan else "") + "|burst"
+    # every cohort directory goes in the key, so c09 alone and c09+c10 are different caches.
+    # "unit2" is the query-unit version: v1 only collapsed nested bursts, v2 also thins the
+    # continuous regime to non-overlapping windows, and the two give different Persons.
+    key = ("|".join(os.path.abspath(q) for q in cohort_dirs(data_dir))
+           + "|" + "|".join(sorted(drop))
+           + ("|gpsnan" if gps_sentinel_nan else "") + "|unit2"
            + (f"|map={os.path.basename(mapping)}:{unmapped}" if mp else ""))
     tag = f"arwise_{label}__{zlib.crc32(key.encode()):08x}"
     cpath = os.path.join(CACHE_DIR, f"cohort_{tag}.joblib")
@@ -263,6 +336,17 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
     if limit:
         files = files[:limit]
     cols = list(pd.read_csv(files[0], nrows=0).columns)
+    # Pooling cohorts assumes one schema. c08, c09 and c10 agree exactly (41 columns, same
+    # order), but say so loudly rather than failing later inside `d[sc]` with a bare KeyError.
+    for f in files[1:]:
+        other = list(pd.read_csv(f, nrows=0).columns)
+        if other != cols:
+            miss, extra = set(cols) - set(other), set(other) - set(cols)
+            raise SystemExit(
+                f"{os.path.basename(f)} does not share {os.path.basename(files[0])}'s columns"
+                + (f"; missing {sorted(miss)}" if miss else "")
+                + (f"; extra {sorted(extra)}" if extra else "")
+                + ("; same names, different order" if not miss and not extra else ""))
     people = {}
     for i, f in enumerate(files, 1):
         p = load_person(f, label, cols, drop, gps_sentinel_nan, mp, unmapped)
@@ -270,8 +354,8 @@ def load_cohort(label=LABELS[0], data_dir=DATA_DIR, limit=0, cache=True, verbose
             people[p.uuid] = p
         if verbose:
             n = "no rows with this label" if p is None else (
-                f"{len(p.y):5d} labelled bursts ({int(p.y.sum()):4d} pos) "
-                f"from {p.n_rows_file:6d} rows")
+                f"{len(p.y):6d} labelled units ({int(p.y.sum()):5d} pos) "
+                f"from {p.n_rows_file:8d} rows  [{p.regime}]")
             print(f"  [{i:2d}/{len(files)}] {pid_of(f):10s} {n}")
     if not people:
         vocab = label_vocabulary(data_dir, mapping, unmapped)

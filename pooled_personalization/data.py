@@ -140,6 +140,7 @@ class Person:
     test: np.ndarray = None
     n_unlabeled: int = 0                # rows dropped because the label was NaN
     n_rows_file: int = 0
+    regime: str = ""                    # arwise only: "burst" or "continuous" (see arwise.py)
 
     def valid(self, setting):
         """Rows usable for `setting`: no NaN in that sensor's features.
